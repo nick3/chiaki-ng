@@ -1,0 +1,2210 @@
+diff --git a/Scripts/run-ios.sh b/Scripts/run-ios.sh
+index d17e407..5da0992 100755
+--- a/Scripts/run-ios.sh
++++ b/Scripts/run-ios.sh
+@@ -89,6 +89,8 @@ cat > "$app_dir/Info.plist" <<'PLIST'
+ <key>UIApplicationSupportsMultipleScenes</key><false/>
+ </dict>
+ <key>UIRequiresFullScreen</key><true/>
++<key>UIFileSharingEnabled</key><true/>
++<key>LSSupportsOpeningDocumentsInPlace</key><true/>
+ <key>UIBackgroundModes</key><array><string>audio</string></array>
+ <key>UISupportedInterfaceOrientations</key><array>
+ <string>UIInterfaceOrientationLandscapeLeft</string>
+@@ -112,11 +114,22 @@ cat > "$app_dir/Info.plist" <<'PLIST'
+ <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
+ <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>kakusan</string></array></dict>
+ </dict></array>
++<key>UTImportedTypeDeclarations</key><array><dict>
++<key>UTTypeIdentifier</key><string>io.github.chiaki-ng.desktop-settings</string>
++<key>UTTypeDescription</key><string>chiaki-ng desktop settings</string>
++<key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
++<key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>ini</string></array></dict>
++</dict></array>
+ <key>CFBundleDocumentTypes</key><array><dict>
+ <key>CFBundleTypeName</key><string>Kakusan invitation or reply</string>
+ <key>CFBundleTypeRole</key><string>Viewer</string>
+ <key>LSHandlerRank</key><string>Owner</string>
+ <key>LSItemContentTypes</key><array><string>io.github.chiaki-ng.kakusan</string></array>
++</dict><dict>
++<key>CFBundleTypeName</key><string>chiaki-ng desktop settings</string>
++<key>CFBundleTypeRole</key><string>Viewer</string>
++<key>LSHandlerRank</key><string>Alternate</string>
++<key>LSItemContentTypes</key><array><string>io.github.chiaki-ng.desktop-settings</string></array>
+ </dict></array>
+ <key>CFBundleURLTypes</key><array><dict>
+ <key>CFBundleURLName</key><string>BUNDLE_ID.stream</string>
+@@ -135,7 +148,7 @@ for localization in "${localizations[@]}"; do
+     /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations: string $localization" "$app_dir/Info.plist"
+ done
+ if [[ "${CHIAKI_KAKUSAN:-0}" == 0 ]]; then
+-    /usr/libexec/PlistBuddy -c "Delete :UTExportedTypeDeclarations" -c "Delete :CFBundleDocumentTypes" \
++    /usr/libexec/PlistBuddy -c "Delete :UTExportedTypeDeclarations" -c "Delete :CFBundleDocumentTypes:0" \
+         "$app_dir/Info.plist"
+ fi
+ if [[ "$app_store" == 1 ]]; then
+diff --git a/Sources/ChiakiClients/Settings/LegacySettingsClient.swift b/Sources/ChiakiClients/Settings/LegacySettingsClient.swift
+new file mode 100644
+index 0000000..86bb21d
+--- /dev/null
++++ b/Sources/ChiakiClients/Settings/LegacySettingsClient.swift
+@@ -0,0 +1,62 @@
++import ComposableArchitecture
++import ChiakiModels
++import Dependencies
++import Foundation
++
++public struct LegacySettingsImportResult: Equatable, Sendable {
++    public let imported: Int
++    public let skipped: Int
++    public let addressesMissing: Int
++    public let profileID: UUID
++    public let profiles: [AccountProfile]
++
++    public init(imported: Int, skipped: Int, addressesMissing: Int, profileID: UUID, profiles: [AccountProfile]) {
++        self.imported = imported
++        self.skipped = skipped
++        self.addressesMissing = addressesMissing
++        self.profileID = profileID
++        self.profiles = profiles
++    }
++}
++
++public enum LegacySettingsImportFailure: Error, Equatable, Sendable {
++    case invalidFile
++    case missingAccountID
++    case noRegisteredHosts
++    case storage
++}
++
++public enum LegacySettingsExportFailure: Error, Equatable, Sendable {
++    case noAccount
++    case noRegisteredHosts
++    case storage
++}
++
++public struct LegacySettingsClient: Sendable {
++    public var importFile: @Sendable (Data) async -> Result<LegacySettingsImportResult, LegacySettingsImportFailure>
++    public var exportFile: @Sendable (AccountID?) async -> Result<Data, LegacySettingsExportFailure>
++
++    public init(
++        importFile: @escaping @Sendable (Data) async
++            -> Result<LegacySettingsImportResult, LegacySettingsImportFailure>,
++        exportFile: @escaping @Sendable (AccountID?) async -> Result<Data, LegacySettingsExportFailure>
++    ) {
++        self.importFile = importFile
++        self.exportFile = exportFile
++    }
++}
++
++extension LegacySettingsClient: TestDependencyKey {
++    public static let testValue = Self(
++        importFile: { _ in .failure(.storage) },
++        exportFile: { _ in .failure(.storage) }
++    )
++    public static let previewValue = testValue
++}
++
++extension DependencyValues {
++    public var legacySettings: LegacySettingsClient {
++        get { self[LegacySettingsClient.self] }
++        set { self[LegacySettingsClient.self] = newValue }
++    }
++}
+diff --git a/Sources/ChiakiClientsLive/Accounts/AccountService.swift b/Sources/ChiakiClientsLive/Accounts/AccountService.swift
+index 4b576ca..c672697 100644
+--- a/Sources/ChiakiClientsLive/Accounts/AccountService.swift
++++ b/Sources/ChiakiClientsLive/Accounts/AccountService.swift
+@@ -48,6 +48,11 @@ public actor AccountService {
+         self.database = database
+     }
+ 
++    deinit {
++        coreLog?.cancel()
++        if case .open(let session) = core { session.close() }
++    }
++
+     /// The cloud status service over the open database.
+     ///
+     /// - Returns: The service, built once.
+diff --git a/Sources/ChiakiClientsLive/Settings/LegacySettingsExport.swift b/Sources/ChiakiClientsLive/Settings/LegacySettingsExport.swift
+new file mode 100644
+index 0000000..aa08694
+--- /dev/null
++++ b/Sources/ChiakiClientsLive/Settings/LegacySettingsExport.swift
+@@ -0,0 +1,45 @@
++import ChiakiClients
++import ChiakiModels
++import ChiakiPersistence
++import Foundation
++
++extension AccountService {
++    public func exportLegacySettings(account: AccountID?) async
++        -> Result<Data, LegacySettingsExportFailure> {
++        guard let account else { return .failure(.noAccount) }
++        do {
++            let repositories = try await storage()
++            let saved = try repositories.consoles.savedConsoles()
++
++            let consoles = Dictionary(
++                saved.consoles.map { ($0.hardwareID, $0) },
++                uniquingKeysWith: { first, _ in first }
++            )
++            let hosts = saved.pairings.compactMap { pairing -> LegacyRegisteredHost? in
++                guard pairing.account == account,
++                      let console = consoles[pairing.console]
++                else {
++                    return nil
++                }
++                let registrationKey = pairing.credentials.registrationKey.withUnsafeBytes { Data($0) }
++                let remotePlayKey = pairing.credentials.remotePlayKey.withUnsafeBytes { Data($0) }
++                return LegacyRegisteredHost(
++                    account: account,
++                    hardwareID: console.hardwareID,
++                    firmware: console.firmware,
++                    name: console.name,
++                    address: console.address,
++                    registrationKey: registrationKey,
++                    remotePlayKey: remotePlayKey,
++                    keyType: pairing.credentials.keyType
++                )
++            }
++            guard !hosts.isEmpty else {
++                return .failure(.noRegisteredHosts)
++            }
++            return .success(LegacySettingsExporter.export(account: account, hosts: hosts))
++        } catch {
++            return .failure(.storage)
++        }
++    }
++}
+diff --git a/Sources/ChiakiClientsLive/Settings/LegacySettingsImport.swift b/Sources/ChiakiClientsLive/Settings/LegacySettingsImport.swift
+new file mode 100644
+index 0000000..2f69ead
+--- /dev/null
++++ b/Sources/ChiakiClientsLive/Settings/LegacySettingsImport.swift
+@@ -0,0 +1,92 @@
++import ChiakiClients
++import ChiakiCoreBridge
++import ChiakiModels
++import ChiakiPersistence
++import Foundation
++
++extension AccountService {
++    public func importLegacySettings(_ data: Data) async
++        -> Result<LegacySettingsImportResult, LegacySettingsImportFailure> {
++        let hosts: [LegacyRegisteredHost]
++        do {
++            hosts = try LegacySettingsImporter.parse(data)
++        } catch {
++            switch error {
++            case .missingAccountID:
++                return .failure(.missingAccountID)
++            case .noRegisteredHosts:
++                return .failure(.noRegisteredHosts)
++            case .invalidEncoding, .invalidHost:
++                return .failure(.invalidFile)
++            }
++        }
++
++        do {
++            let repositories = try await storage()
++            let account = hosts[0].account
++            var profiles = try repositories.accounts.list()
++            let existing = profiles.first(where: { $0.accountID == account })
++            if existing == nil || UsersBridge().find(account) == nil {
++                _ = try await addAccountID(
++                    profile: existing?.id ?? UUID(), name: existing?.name ?? "PSN", account: account
++                )
++                profiles = try repositories.accounts.list()
++            }
++            guard let profile = profiles.first(where: { $0.accountID == account }) else {
++                return .failure(.storage)
++            }
++
++            var imported = 0
++            var skipped = 0
++            var addressesMissing = 0
++            for host in hosts {
++                guard let registrationKey = SecretBytes(data: host.registrationKey),
++                      let remotePlayKey = SecretBytes(data: host.remotePlayKey),
++                      let credentials = PairingCredentials(
++                          registrationKey: registrationKey,
++                          remotePlayKey: remotePlayKey,
++                          keyType: host.keyType
++                      )
++                else {
++                    skipped += 1
++                    continue
++                }
++                let console = StoredConsole(
++                    hardwareID: host.hardwareID,
++                    firmware: host.firmware,
++                    name: host.name,
++                    nameSource: .pairing,
++                    address: host.address
++                )
++                switch PairingBridge().importRegistration(
++                    account: account, console: console, credentials: credentials
++                ) {
++                case .success(let saved):
++                    imported += 1
++                    if saved.address == nil { addressesMissing += 1 }
++                case .failure(.rejected), .failure(.invalidInput):
++                    skipped += 1
++                case .failure:
++                    return .failure(.storage)
++                }
++            }
++            guard imported > 0 else { return .failure(.invalidFile) }
++            return .success(LegacySettingsImportResult(
++                imported: imported,
++                skipped: skipped,
++                addressesMissing: addressesMissing,
++                profileID: profile.id,
++                profiles: profiles
++            ))
++        } catch {
++            return .failure(.storage)
++        }
++    }
++}
++
++private extension SecretBytes {
++    init?(data: Data) {
++        var copy = data
++        self.init(wiping: &copy)
++    }
++}
+diff --git a/Sources/ChiakiCoreBridge/Consoles/PairingBridge.swift b/Sources/ChiakiCoreBridge/Consoles/PairingBridge.swift
+index a8de8d8..5b2ace6 100644
+--- a/Sources/ChiakiCoreBridge/Consoles/PairingBridge.swift
++++ b/Sources/ChiakiCoreBridge/Consoles/PairingBridge.swift
+@@ -21,6 +21,32 @@ public struct PairingBridge: Sendable {
+     /// Creates a bridge over the process's open core.
+     public init() {}
+ 
++    /// Installs an existing pairing through the same console store used for a live pairing exchange.
++    public func importRegistration(
++        account: AccountID, console: StoredConsole, credentials: borrowing PairingCredentials
++    ) -> Result<PairedConsole, PairingFailure> {
++        var facts = chiaki_bridge.ConsoleFacts()
++        facts.hardware_id = chiaki_bridge.Bytes(console.hardwareID.bytes)
++        facts.firmware = switch console.firmware {
++        case .ps4_8: .ps4_8
++        case .ps4_9: .ps4_9
++        case .ps4_10: .ps4_10
++        case .ps5: .ps5_1
++        }
++        facts.name = std.string(console.name)
++        if let address = console.address {
++            facts.address = .init(std.string(address))
++        }
++        return credentials.registrationKey.withUnsafeBytes { registration in
++            credentials.remotePlayKey.withUnsafeBytes { remote in
++                Self.result(of: chiaki_bridge.PairingBridge.import_registration(
++                    UsersBridge.vector(account), facts, registration.baseAddress, remote.baseAddress,
++                    registration.count, credentials.keyType
++                ), overInternet: false)
++            }
++        }
++    }
++
+     /// Pairs one console and saves the pairing through the console store.
+     ///
+     /// - Parameters:
+diff --git a/Sources/ChiakiFeatures/Accounts/WelcomeView.swift b/Sources/ChiakiFeatures/Accounts/WelcomeView.swift
+index 0e32a4b..bc2d73c 100644
+--- a/Sources/ChiakiFeatures/Accounts/WelcomeView.swift
++++ b/Sources/ChiakiFeatures/Accounts/WelcomeView.swift
+@@ -16,7 +16,14 @@ struct WelcomeView: View {
+ 
+     /// The view: the choices alone, beside the logo the entry screen draws.
+     var body: some View {
+-        FlowTileRow(choices, focusedAction: focusedAction)
++        #if os(iOS)
++            VStack(spacing: 14) {
++                FlowTileRow(choices, focusedAction: focusedAction)
++                MobileLegacySettingsSheetButton()
++            }
++        #else
++            FlowTileRow(choices, focusedAction: focusedAction)
++        #endif
+     }
+ 
+     /// The tiles, left to right: the PSN sign-in first, then the account id route, then joining a game and
+diff --git a/Sources/ChiakiFeatures/Mobile/MobileAccountView.swift b/Sources/ChiakiFeatures/Mobile/MobileAccountView.swift
+index dde2e5c..4f66444 100644
+--- a/Sources/ChiakiFeatures/Mobile/MobileAccountView.swift
++++ b/Sources/ChiakiFeatures/Mobile/MobileAccountView.swift
+@@ -108,6 +108,7 @@ struct MobileAccountView: View {
+                     }
+                 }
+             }
++            MobileLegacySettingsSheetButton()
+         }
+     }
+ 
+diff --git a/Sources/ChiakiFeatures/Mobile/MobileConsolesView.swift b/Sources/ChiakiFeatures/Mobile/MobileConsolesView.swift
+--- a/Sources/ChiakiFeatures/Mobile/MobileConsolesView.swift
++++ b/Sources/ChiakiFeatures/Mobile/MobileConsolesView.swift
+@@ -15,7 +15,10 @@ struct MobileConsolesView: View {
+         let consoles = MobileConsoleStatus.all(in: store.state)
+         ScrollView {
+             VStack(alignment: .leading, spacing: 20) {
+-                MobilePageTitle(.mobileConsolesTitle)
++                HStack(spacing: 16) {
++                    MobilePageTitle(.mobileConsolesTitle)
++                    MobileLegacySettingsSheetButton()
++                }
+                 if consoles.count == 1, let only = consoles.first {
+                     single(only)
+                 } else {
+diff --git a/Sources/ChiakiFeatures/Mobile/MobileLegacySettingsTransfer.swift b/Sources/ChiakiFeatures/Mobile/MobileLegacySettingsTransfer.swift
+new file mode 100644
+index 0000000..39ebebb
+--- /dev/null
++++ b/Sources/ChiakiFeatures/Mobile/MobileLegacySettingsTransfer.swift
+@@ -0,0 +1,212 @@
++import ChiakiClients
++import ChiakiModels
++import Dependencies
++import DesignSystem
++import Foundation
++import SwiftUI
++import UniformTypeIdentifiers
++
++struct DesktopSettingsPresentation: Identifiable {
++    let id = UUID()
++    var file: URL?
++}
++
++extension EnvironmentValues {
++    @Entry var openSettingsTransfer: @MainActor () -> Void = {}
++}
++
++struct MobileLegacySettingsSheetButton: View {
++    @Environment(\.openSettingsTransfer) private var open
++
++    var body: some View {
++        Button(action: open) {
++            Label {
++                Text(.desktopTransferTitle)
++            } icon: {
++                Image(systemName: "arrow.left.arrow.right")
++            }
++            .font(.subheadline.weight(.semibold))
++            .padding(.horizontal, 14)
++            .frame(minHeight: 44)
++            .contentShape(Capsule())
++        }
++        .buttonStyle(.plain)
++        .glassEffect(AppGlass.control.interactive(), in: .capsule)
++        .accessibilityIdentifier("desktop-settings-transfer")
++    }
++}
++
++private extension UTType {
++    static let desktopINI = UTType(importedAs: "io.github.chiaki-ng.desktop-settings", conformingTo: .data)
++}
++
++private struct LegacySettingsDocument: FileDocument {
++    static let readableContentTypes: [UTType] = [.desktopINI]
++    let data: Data
++
++    init(_ data: Data) { self.data = data }
++
++    init(configuration: ReadConfiguration) throws {
++        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
++        self.data = data
++    }
++
++    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
++        FileWrapper(regularFileWithContents: data)
++    }
++
++    nonisolated static func read(_ url: URL) throws -> Data {
++        guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
++        let scoped = url.startAccessingSecurityScopedResource()
++        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++        var readResult: Result<Data, Error>?
++        var coordinationError: NSError?
++        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
++            readResult = Result {
++                let reader = try FileHandle(forReadingFrom: coordinatedURL)
++                defer { try? reader.close() }
++                let limit = 8 * 1024 * 1024
++                let data = try reader.read(upToCount: limit + 1) ?? Data()
++                guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
++                return data
++            }
++        }
++        if let coordinationError { throw coordinationError }
++        guard let readResult else { throw CocoaError(.fileReadUnknown) }
++        return try readResult.get()
++    }
++}
++
++struct MobileLegacySettingsSheet: View {
++    let account: AccountID?
++    let file: URL?
++    let imported: (LegacySettingsImportResult) -> Void
++
++    @Dependency(\.legacySettings) private var service
++    @Environment(\.dismiss) private var dismiss
++    @State private var picking = false
++    @State private var exporting = false
++    @State private var busy = false
++    @State private var document: LegacySettingsDocument?
++    @State private var feedback: LocalizedStringResource?
++    @State private var failed = false
++    @State private var importedOpenedFile = false
++
++    var body: some View {
++        NavigationStack {
++            ScrollView {
++                if let file, !importedOpenedFile {
++                    Text(verbatim: file.lastPathComponent)
++                        .font(.headline)
++                        .padding(.bottom, 8)
++                }
++                MobileSettingsGroup(footer: .desktopTransferSecurity) {
++                    MobileRow(.desktopTransferImport, tint: Palette.accent) {
++                        MobileRowIcon(symbol: "square.and.arrow.down", color: Palette.accent)
++                    } action: {
++                        if let file, !importedOpenedFile {
++                            Task { await importFile(file) }
++                        } else {
++                            picking = true
++                        }
++                    }
++                    .accessibilityIdentifier("desktop-settings-import")
++                    MobileRow(.desktopTransferExport, tint: Palette.accent) {
++                        MobileRowIcon(symbol: "square.and.arrow.up", color: Palette.accent)
++                    } action: {
++                        Task { await exportFile() }
++                    }
++                    .accessibilityIdentifier("desktop-settings-export")
++                }
++                .disabled(busy)
++                if busy { ProgressView() }
++                if let feedback {
++                    Text(feedback)
++                        .foregroundStyle(failed ? .red : .secondary)
++                        .accessibilityIdentifier("desktop-settings-result")
++                }
++            }
++            .padding(20)
++            .navigationTitle(Text(.desktopTransferTitle))
++            #if os(iOS)
++                .navigationBarTitleDisplayMode(.inline)
++            #endif
++            .toolbar {
++                ToolbarItem(placement: .confirmationAction) {
++                    Button { dismiss() } label: { Text(.commonDone) }
++                        .disabled(busy)
++                }
++            }
++        }
++        .presentationDetents([.medium, .large])
++        .interactiveDismissDisabled(busy)
++        .fileImporter(isPresented: $picking, allowedContentTypes: [.desktopINI, .data]) { result in
++            switch result {
++            case .success(let url): Task { await importFile(url) }
++            case .failure(let error): fileError(error)
++            }
++        }
++        .fileExporter(isPresented: $exporting, document: document, contentTypes: [.desktopINI],
++                      defaultFilename: "chiaki-ng-iPad.ini") { result in
++            document = nil
++            switch result {
++            case .success: report(.desktopTransferExported)
++            case .failure(let error): fileError(error)
++            }
++        } onCancellation: { document = nil }
++        .fileDialogDefaultDirectory(.documentsDirectory)
++    }
++
++    private func report(_ message: LocalizedStringResource, error: Bool = false) {
++        failed = error
++        feedback = message
++    }
++
++    private func fileError(_ error: Error) {
++        if (error as NSError).domain == NSCocoaErrorDomain,
++           (error as NSError).code == NSUserCancelledError { return }
++        report(.desktopTransferFileError, error: true)
++    }
++
++    private func importFile(_ url: URL) async {
++        guard !busy else { return }
++        importedOpenedFile = true
++        busy = true
++        defer { busy = false }
++        do {
++            let data = try await Task.detached(priority: .userInitiated) {
++                try LegacySettingsDocument.read(url)
++            }.value
++            switch await service.importFile(data) {
++            case .success(let result):
++                imported(result)
++                if result.skipped > 0 {
++                    report(.desktopTransferPartial(imported: result.imported, skipped: result.skipped, missing: result.addressesMissing))
++                } else if result.addressesMissing > 0 {
++                    report(.desktopTransferNeedAddress(count: result.addressesMissing))
++                } else {
++                    report(.desktopTransferImported(count: result.imported))
++                }
++            case .failure(.missingAccountID): report(.desktopTransferMissingAccount, error: true)
++            case .failure(.noRegisteredHosts): report(.desktopTransferNoHosts, error: true)
++            case .failure(.invalidFile): report(.desktopTransferInvalid, error: true)
++            case .failure(.storage): report(.desktopTransferStorageError, error: true)
++            }
++        } catch {
++            fileError(error)
++        }
++    }
++
++    private func exportFile() async {
++        guard !busy else { return }
++        busy = true
++        defer { busy = false }
++        switch await service.exportFile(account) {
++        case .success(let data):
++            document = LegacySettingsDocument(data)
++            exporting = true
++        case .failure(.noAccount), .failure(.noRegisteredHosts): report(.desktopTransferNothingToExport, error: true)
++        case .failure(.storage): report(.desktopTransferStorageError, error: true)
++        }
++    }
++}
+diff --git a/Sources/ChiakiFeatures/Mobile/MobileTextEntry.swift b/Sources/ChiakiFeatures/Mobile/MobileTextEntry.swift
+index 42dc614..73aa310 100644
+--- a/Sources/ChiakiFeatures/Mobile/MobileTextEntry.swift
++++ b/Sources/ChiakiFeatures/Mobile/MobileTextEntry.swift
+@@ -17,9 +17,9 @@ struct MobileTextEntryStage: ViewModifier {
+             .environment(\.touchKeyboard, TouchKeyboardAction { entry = $0 })
+             .overlay {
+                 if let entry {
+-                    MobileTextEntryEditor(entry: entry) {
+-                        entry.finished?()
++                    MobileTextEntryEditor(entry: entry) { accepted in
+                         self.entry = nil
++                        entry.finish(accepted: accepted)
+                     }
+                     .id(entry.id)
+                     .transition(.opacity)
+@@ -32,22 +32,27 @@ struct MobileTextEntryStage: ViewModifier {
+ /// The editor of an open field: a dimmed screen with the field large in the space above the keyboard.
+ private struct MobileTextEntryEditor: View {
+     let entry: TouchKeyboardRequest
+-    let close: () -> Void
++    let close: (Bool) -> Void
+     @FocusState private var focused: Bool
++    @State private var didClose = false
+ 
+     var body: some View {
+         ZStack {
+             Rectangle()
+                 .fill(.black.opacity(0.7))
+                 .ignoresSafeArea()
+-                .onTapGesture(perform: close)
++                .onTapGesture {
++                    finish(false)
++                }
+             VStack(alignment: .leading, spacing: 10) {
+                 HStack {
+                     Text(entry.title)
+                         .font(.subheadline.weight(.semibold))
+                         .foregroundStyle(.secondary)
+                     Spacer()
+-                    Button(action: close) {
++                    Button {
++                        finish(true)
++                    } label: {
+                         Text(.commonDone)
+                     }
+                     .buttonStyle(.glassProminent)
+@@ -71,12 +76,20 @@ private struct MobileTextEntryEditor: View {
+             focused = true
+         }
+         .onChange(of: focused) { _, isFocused in
+-            if !isFocused {
+-                close()
++            if !isFocused, entry.done == nil {
++                finish(false)
+             }
+         }
+     }
+ 
++    private func finish(_ accepted: Bool) {
++        guard !didClose else {
++            return
++        }
++        didClose = true
++        close(accepted)
++    }
++
+     @ViewBuilder private var field: some View {
+         if entry.secure {
+             SecureField(text: entry.text, prompt: Text(entry.prompt)) {
+@@ -84,7 +97,9 @@ private struct MobileTextEntryEditor: View {
+             }
+             .modifier(MobileTextEntryInput(entry: entry, focused: $focused))
+             .submitLabel(.done)
+-            .onSubmit(close)
++            .onSubmit {
++                finish(true)
++            }
+         } else if entry.multiline {
+             TextField(text: entry.text, prompt: Text(entry.prompt), axis: .vertical) {
+                 Text(entry.title)
+@@ -101,7 +116,9 @@ private struct MobileTextEntryEditor: View {
+                     ? .search
+                     : .done
+             )
+-            .onSubmit(close)
++            .onSubmit {
++                finish(true)
++            }
+         }
+     }
+ }
+diff --git a/Sources/ChiakiFeatures/Playback/Stream/StreamFeature.swift b/Sources/ChiakiFeatures/Playback/Stream/StreamFeature.swift
+index 12379ac..698cf79 100644
+--- a/Sources/ChiakiFeatures/Playback/Stream/StreamFeature.swift
++++ b/Sources/ChiakiFeatures/Playback/Stream/StreamFeature.swift
+@@ -1231,6 +1231,9 @@ extension StreamFeature {
+         case .submitAccessCode(let code):
+             return submit(code, state: &state)
+         case .cancelAccess:
++            guard state.access.prompt != nil else {
++                return .none
++            }
+             let pad = state.access.passcodePad
+             state.access = .idle
+             if let pad {
+diff --git a/Sources/ChiakiFeatures/Playback/StreamAccessCodeOverlay.swift b/Sources/ChiakiFeatures/Playback/StreamAccessCodeOverlay.swift
+index 0f16f49..0e8bb5c 100644
+--- a/Sources/ChiakiFeatures/Playback/StreamAccessCodeOverlay.swift
++++ b/Sources/ChiakiFeatures/Playback/StreamAccessCodeOverlay.swift
+@@ -80,6 +80,9 @@ struct StreamAccessCodeOverlay: View {
+                         Dimming.standard.color
+                             .contentShape(Rectangle())
+                             .accessibilityLabel(.playbackAccessCodeCancelEntry)
++                            #if os(iOS)
++                                .onTapGesture(perform: cancel)
++                            #endif
+                         VStack(spacing: compact
+                             ? 10
+                             : 20) {
+@@ -108,6 +111,32 @@ struct StreamAccessCodeOverlay: View {
+                                                     .fixedSize(horizontal: false, vertical: !compact)
+                                     }
+                                 accessField(for: prompt)
++                                    .controllerKeyboard(
++                                        title: title(for: prompt),
++                                        text: codeBinding,
++                                        isFocused: focused == .code,
++                                        secure: true,
++                                        numberPad: true,
++                                        presentationRequest: keyboardRequest,
++                                        presentationWindow: keyboardWindow ?? hostWindow,
++                                        touchEntry: Self.touchEntry(
++                                            title: title(for: prompt),
++                                            text: codeBinding,
++                                            submit: submit
++                                        ),
++                                        onDismiss: { advance in
++                                            #if os(iOS)
++                                                if advance, code.count == 4 {
++                                                    submitCode()
++                                                    return
++                                                }
++                                            #endif
++                                            controllerFocus = advance && code.count == 4
++                                                ? .continue
++                                                : .code
++                                            focused = controllerFocus
++                                        }
++                                    )
+                                 if rejected {
+                                     Label(
+                                         .playbackAccessCodeRejected,
+@@ -151,28 +180,14 @@ struct StreamAccessCodeOverlay: View {
+                                 .frame(width: min(410, room.width - 2 * max(16, layout.sideInset)))
+                                 .menuFocusSection()
+                                 .menuDefaultFocus($focused, .code)
+-                                .controllerKeyboard(
+-                                    title: title(for: prompt),
+-                                    text: codeBinding,
+-                                    isFocused: focused == .code,
+-                                    secure: true,
+-                                    numberPad: true,
+-                                    presentationRequest: keyboardRequest,
+-                                    presentationWindow: keyboardWindow ?? hostWindow,
+-                                    onDismiss: { advance in
+-                                        controllerFocus = advance && code.count == 4
+-                                            ? .continue
+-                                            : .code
+-                                        focused = controllerFocus
+-                                    }
+-                                )
+                                 .modalCard(.overlay)
++                                .contentShape(Rectangle())
+                                 .padding(.top, keyboardShown
+                                     ? 8
+                                     : 0)
+-                                    .background(
+-                                        DismissOnOutsideClick(active: true, dismiss: cancel)
+-                                    )
++                                    #if os(macOS)
++                                        .background(DismissOnOutsideClick(active: true, dismiss: cancel))
++                                    #endif
+                                     .transition(
+                                         reduceMotion
+                                             ? .opacity
+@@ -181,6 +196,7 @@ struct StreamAccessCodeOverlay: View {
+                     }
+                     .background(WindowAccessor { hostWindow = $0 })
+                     .onAppear {
++                        code = ""
+                         navigator?.inputGate.presentations.insert(presentationID)
+                         controllerFocus = .code
+                         focused = .code
+@@ -193,14 +209,14 @@ struct StreamAccessCodeOverlay: View {
+                             keepCodeFocus()
+                         }
+                         focusMoveHandlerID = navigator?.handlers.registerFocusMove { window, direction in
+-                            guard !PlaybackWindowControl.hasAttachedSheet(window) else {
++                            guard !WindowFocus(window).hasAttachedSheet else {
+                                 return false
+                             }
+                             moveFocus(direction)
+                             return true
+                         }
+                         activationHandlerID = navigator?.handlers.registerModalActivation { window in
+-                            guard !PlaybackWindowControl.hasAttachedSheet(window) else {
++                            guard !WindowFocus(window).hasAttachedSheet else {
+                                 return false
+                             }
+                             switch controllerFocus {
+@@ -219,6 +235,7 @@ struct StreamAccessCodeOverlay: View {
+                     .onChange(of: phase) { _, value in
+                         switch value {
+                         case .requested, .failed:
++                            code = ""
+                             controllerFocus = .code
+                             focused = .code
+                             keepCodeFocus()
+@@ -235,12 +252,28 @@ struct StreamAccessCodeOverlay: View {
+                             navigator?.handlers.unregister(activationHandlerID)
+                         }
+                     }
++                    #if os(iOS)
++                        .mobileTextEntryStage()
++                    #endif
+             }
+         }
+     }
+ }
+ 
+ extension StreamAccessCodeOverlay {
++    static func touchEntry(
++        title: LocalizedStringResource,
++        text: Binding<String>,
++        submit: @escaping @MainActor @Sendable (StreamAccessCode) -> Void
++    ) -> TouchKeyboardRequest {
++        TouchKeyboardRequest(title: title, prompt: title, text: text, kind: .number, secure: true, done: {
++            guard let code = StreamAccessCode(text.wrappedValue) else {
++                return
++            }
++            submit(code)
++        })
++    }
++
+     private func beginTyping() {
+         controllerFocus = .code
+         focused = .code
+diff --git a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+index 022c7ca..85d730e 100644
+--- a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
++++ b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+@@ -1403,6 +1403,12 @@
+             "state" : "translated",
+             "value" : "Sign in with your phone or email. PSN features such as play outside your home network are enabled."
+           }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "使用手机或邮箱登录，以便在家庭网络以外游玩。"
++          }
+         }
+       }
+     },
+@@ -13783,6 +13789,104 @@
+         }
+       }
+     },
++    "desktop.transfer.title" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Import / Export Settings" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "导入 / 导出配置" } }
++      }
++    },
++    "desktop.transfer.import" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Import desktop INI" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "导入桌面端 INI" } }
++      }
++    },
++    "desktop.transfer.export" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Export paired consoles" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "导出已配对主机" } }
++      }
++    },
++    "desktop.transfer.security" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use an INI exported by chiaki-ng on Mac or PC. Exports contain unencrypted pairing keys for this account. Keep them private. Importing on desktop replaces the chiaki-ng-iPad profile, not the default profile." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请选择 Mac 或 PC 上 chiaki-ng 导出的 INI。导出文件含当前账户的明文配对密钥，请勿公开分享。导回桌面端时会替换 chiaki-ng-iPad 配置，不会替换默认配置。" } }
++      }
++    },
++    "desktop.transfer.imported" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Paired consoles imported: %(count)lld. Tap Done to view them." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已导入 %(count)lld 台已配对主机。点「完成」查看主机列表。" } }
++      }
++    },
++    "desktop.transfer.partial" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Imported: %(imported)lld. Skipped: %(skipped)lld. Imported consoles needing a local address: %(missing)lld." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已导入 %(imported)lld 台主机，跳过 %(skipped)lld 台。已导入主机中有 %(missing)lld 台需要补充局域网地址。" } }
++      }
++    },
++    "desktop.transfer.needAddress" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Pairings imported. Consoles without a local address: %(count)lld. Add their IP in the console list." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "配对已导入。还有 %(count)lld 台主机缺少局域网地址，请在主机列表中补充 IP。" } }
++      }
++    },
++    "desktop.transfer.exported" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Saved the desktop-compatible INI." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已保存桌面端可导入的 INI 文件。" } }
++      }
++    },
++    "desktop.transfer.missingAccount" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "The INI does not contain a valid PSN account ID." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "此 INI 缺少有效的 PSN 账户 ID。" } }
++      }
++    },
++    "desktop.transfer.noHosts" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "No paired consoles were found in this INI." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "此 INI 中没有已配对主机。" } }
++      }
++    },
++    "desktop.transfer.invalid" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "This is not a valid desktop pairing export. Export the settings again on Mac or PC." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "文件不是有效的桌面配对配置。请在 Mac 或 PC 上重新导出。" } }
++      }
++    },
++    "desktop.transfer.nothingToExport" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Pair or import a console before exporting this account." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "此账户还没有可导出的主机。请先配对或导入。" } }
++      }
++    },
++    "desktop.transfer.storageError" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Couldn't access the saved pairings. Unlock the device and try again." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "无法读写本机的配对信息。请解锁设备后重试。" } }
++      }
++    },
++    "desktop.transfer.fileError" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Couldn't access the file. Choose a readable INI (up to 8 MB) or another save location." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "无法访问文件。请选择可读取的 INI（最大 8 MB），或更换保存位置。" } }
++      }
++    },
+     "mobile.entry.reloadAccounts" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/Sources/ChiakiFeatures/Root/RootAccountsReducer.swift b/Sources/ChiakiFeatures/Root/RootAccountsReducer.swift
+index ade855b..9dd9c85 100644
+--- a/Sources/ChiakiFeatures/Root/RootAccountsReducer.swift
++++ b/Sources/ChiakiFeatures/Root/RootAccountsReducer.swift
+@@ -25,6 +25,23 @@ struct RootAccountsReducer: Reducer {
+     var body: some ReducerOf<Self> {
+         Reduce { state, action in
+             switch action {
++            case .legacySettingsImported(let result):
++                state.restoringSelection = nil
++                if case .loading = state.accounts.operation { state.accounts.operation.stop() }
++                state.accounts.refresh.stop()
++                state.accounts.accounts = result.profiles
++                state.accounts.availability = .settled
++                state.appData.restoreProfiles(result.profiles.map(RegistrationFlow.Profile.init))
++                state.appData.selectProfile(result.profileID)
++                let arrival: Effect<Action> = switch state.route {
++                case .stream, .kakusanGuest: .none
++                default: RootRouter.show(.library, state: &state)
++                }
++                return .merge(
++                    arrival, persist(result.profileID), .send(.consoleCatalog(.observe)),
++                    .send(.consoleCatalog(.load)), .send(.library(.mobileSectionTapped(.consoles))),
++                    Self.stopForeignCloudPlayback(state)
++                )
+             case .activeAccountRestored(let id, let active):
+                 guard state.restoringSelection == id else {
+                     return .none
+diff --git a/Sources/ChiakiFeatures/Root/RootFeature.swift b/Sources/ChiakiFeatures/Root/RootFeature.swift
+index 79a26db..3127ce1 100644
+--- a/Sources/ChiakiFeatures/Root/RootFeature.swift
++++ b/Sources/ChiakiFeatures/Root/RootFeature.swift
+@@ -255,6 +255,9 @@ public struct RootFeature {
+         /// A Kakusan invitation or reply file was opened.
+         case kakusanFileOpened(KakusanBlock)
+ 
++        /// Desktop settings were saved for this account.
++        case legacySettingsImported(LegacySettingsImportResult)
++
+         /// A stream was asked for on the command line or by a file.
+         case launchRequested(LaunchRequest)
+ 
+diff --git a/Sources/ChiakiFeatures/Root/RootView.swift b/Sources/ChiakiFeatures/Root/RootView.swift
+index 820159e..e204af1 100644
+--- a/Sources/ChiakiFeatures/Root/RootView.swift
++++ b/Sources/ChiakiFeatures/Root/RootView.swift
+@@ -11,6 +11,7 @@ import SwiftUI
+ public struct RootView: View {
+     /// The root.
+     let store: StoreOf<RootFeature>
++    private let openOtherURL: (URL) -> Void
+ 
+     @Environment(\.menuNavigator) private var navigator
+     @Environment(\.controllerNavigation) private var controllerNavigation
+@@ -19,12 +20,14 @@ public struct RootView: View {
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @State private var topControlsLayout = TopControlsLayout()
+     @State private var hostWindow: PlatformWindow?
++    @State private var settingsTransfer: DesktopSettingsPresentation?
+ 
+     /// Creates the application's view.
+     ///
+     /// - Parameter store: The root.
+-    public init(store: StoreOf<RootFeature>) {
++    public init(store: StoreOf<RootFeature>, openOtherURL: @escaping (URL) -> Void = { _ in }) {
+         self.store = store
++        self.openOtherURL = openOtherURL
+     }
+ 
+     private var animation: Animation? {
+@@ -130,7 +133,22 @@ public struct RootView: View {
+             .environment(\.virtualGamepad, store.scope(state: \.virtualGamepad, action: \.virtualGamepad))
+         #if os(iOS)
+             .mobileTextEntryStage()
++            .environment(\.openSettingsTransfer, { settingsTransfer = DesktopSettingsPresentation() })
++            .sheet(item: $settingsTransfer) { presentation in
++                MobileLegacySettingsSheet(account: legacySettingsAccount, file: presentation.file) { result in
++                    store.send(.legacySettingsImported(result))
++                }
++            }
+         #endif
++            .onOpenURL { url in
++                #if os(iOS)
++                    if url.isFileURL, url.pathExtension.lowercased() == "ini" {
++                        settingsTransfer = DesktopSettingsPresentation(file: url)
++                        return
++                    }
++                #endif
++                openOtherURL(url)
++            }
+     }
+ 
+     @ViewBuilder private func screen(size: CGSize) -> some View {
+@@ -224,6 +242,10 @@ public struct RootView: View {
+         store.stream.failureMessage.map { String(localized: $0) }
+     }
+ 
++    private var legacySettingsAccount: AccountID? {
++        store.selectedProfile?.accountID.flatMap(AccountID.init(base64:))
++    }
++
+     private var confirmation: RootConfirmation? {
+         let editor: ConsoleEditFlow? =
+             if case .consoleEditor(let editor) = store.destination {
+@@ -492,6 +514,11 @@ private struct RootLibraryScreen: View {
+ 
+     private var classic: some View {
+         VStack(spacing: 18) {
++            #if os(iOS)
++                if layout.touch {
++                    MobileLegacySettingsSheetButton()
++                }
++            #endif
+             LibraryView(store: store.scope(state: \.library, action: \.library))
+                 .environment(\.cloudLibraryHeight, max(360, size.height - 190))
+             if let failure = store.registrationFailure {
+diff --git a/Sources/ChiakiNG/App/AppComposition.swift b/Sources/ChiakiNG/App/AppComposition.swift
+index 51488d4..921a436 100644
+--- a/Sources/ChiakiNG/App/AppComposition.swift
++++ b/Sources/ChiakiNG/App/AppComposition.swift
+@@ -129,6 +129,15 @@ final class AppComposition {
+         values.network = .live
+         values.controllers = .native(input.backend, lights: input.lights)
+         values.virtualGamepadLink = input.virtualGamepadLink
++        values.legacySettings = LegacySettingsClient { data in
++            let result = await self.accounts.importLegacySettings(data)
++            if case .success = result {
++                self.consoleCatalogChanges.post()
++            }
++            return result
++        } exportFile: { account in
++            await self.accounts.exportLegacySettings(account: account)
++        }
+         values.openURL = OpenURLEffect { url in
+             await PlatformWorkspace.open(url)
+         }
+diff --git a/Sources/ChiakiNG/App/ChiakiNGApp.swift b/Sources/ChiakiNG/App/ChiakiNGApp.swift
+index c8fec12..530570a 100644
+--- a/Sources/ChiakiNG/App/ChiakiNGApp.swift
++++ b/Sources/ChiakiNG/App/ChiakiNGApp.swift
+@@ -100,7 +100,7 @@ struct ChiakiNGApp: App {
+             } else if let diagnostic {
+                 Text(diagnostic.status)
+             } else {
+-                RootView(store: Self.store)
++                RootView(store: Self.store, openOtherURL: Self.openURL)
+                     .tint(Palette.accent)
+                     .toggleStyle(AccentCheckboxToggleStyle())
+                     .screenLayout()
+@@ -122,15 +122,6 @@ struct ChiakiNGApp: App {
+                     .environment(\.artContentBounds, Self.root.artBounds)
+                     .environment(\.sampleArtStudio, Self.root.sampleArt)
+                     .launchNotice(Self.store.scope(state: \.launch, action: \.launch))
+-                    .onOpenURL { url in
+-                        if KakusanBuild.included, let block = KakusanBlockFile.read(url) {
+-                            Self.store.send(.kakusanFileOpened(block))
+-                            return
+-                        }
+-                        LaunchCommandLine.open(url) { request in
+-                            Self.store.send(.launchRequested(request))
+-                        }
+-                    }
+                     .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
+             }
+         }
+@@ -146,6 +137,14 @@ struct ChiakiNGApp: App {
+                 #endif
+             }
+     }
++
++    private static func openURL(_ url: URL) {
++        if KakusanBuild.included, let block = KakusanBlockFile.read(url) {
++            store.send(.kakusanFileOpened(block))
++            return
++        }
++        LaunchCommandLine.open(url) { store.send(.launchRequested($0)) }
++    }
+ }
+ 
+ /// Receives application lifecycle events: starts and stops controller input and sleep observation, and lets
+diff --git a/Sources/ChiakiPersistence/Legacy/LegacySettingsExporter.swift b/Sources/ChiakiPersistence/Legacy/LegacySettingsExporter.swift
+new file mode 100644
+index 0000000..05378e8
+--- /dev/null
++++ b/Sources/ChiakiPersistence/Legacy/LegacySettingsExporter.swift
+@@ -0,0 +1,91 @@
++import ChiakiModels
++import Foundation
++
++/// Writes the registered-console subset of the classic Qt settings export.
++public enum LegacySettingsExporter {
++    /// Creates a Qt `QSettings::IniFormat` document that the desktop client can import.
++    ///
++    /// The legacy format stores one account id for the whole file. Callers should pass the account whose
++    /// pairings are being exported.
++    public static func export(account: AccountID, hosts: [LegacyRegisteredHost]) -> Data {
++        var lines = [
++            "[General]",
++            "version=2",
++            "",
++            "[manual_hosts]"
++        ]
++
++        let addressedHosts = hosts.filter { $0.address != nil }
++        for (offset, host) in addressedHosts.enumerated() {
++            let index = offset + 1
++            lines.append("\(index)\\host=\(escapeText(host.address ?? ""))")
++            lines.append("\(index)\\id=\(offset)")
++            lines.append("\(index)\\registered=true")
++            lines.append("\(index)\\registered_mac=\(byteArray(host.hardwareID.data))")
++        }
++        lines.append("size=\(addressedHosts.count)")
++        lines.append("")
++        lines.append("[registered_hosts]")
++
++        for (offset, host) in hosts.enumerated() {
++            let index = offset + 1
++            lines.append("\(index)\\rp_key=\(byteArray(host.remotePlayKey))")
++            lines.append("\(index)\\rp_key_type=\(host.keyType)")
++            lines.append("\(index)\\rp_regist_key=\(byteArray(host.registrationKey))")
++            lines.append("\(index)\\server_mac=\(byteArray(host.hardwareID.data))")
++            lines.append("\(index)\\server_nickname=\(escapeText(host.name))")
++            lines.append("\(index)\\target=\(target(for: host.firmware))")
++        }
++        lines.append("size=\(hosts.count)")
++        lines.append("")
++        lines.append("[settings]")
++        lines.append("hw_decoder=auto")
++        lines.append("psn_account_id=\"\(account.base64)\"")
++        lines.append("this_profile=chiaki-ng-iPad")
++        lines.append("")
++
++        return Data(lines.joined(separator: "\n").utf8)
++    }
++
++    private static func target(for firmware: ConsoleFirmware) -> Int {
++        switch firmware {
++        case .ps4_8:
++            800
++        case .ps4_9:
++            900
++        case .ps4_10:
++            1000
++        case .ps5:
++            1_000_100
++        }
++    }
++
++    private static func byteArray(_ data: Data) -> String {
++        let encoded = data.map { "\\x" + String($0, radix: 16) }.joined()
++        return "@ByteArray(\(encoded))"
++    }
++
++    private static func escapeText(_ value: String) -> String {
++        var text = value
++        if value.utf8.contains(0) {
++            text = "@String(\(value))"
++        } else if value.utf8.first == UInt8(ascii: "@") {
++            text = "@" + value
++        }
++        var quoted = "\""
++        var afterHexEscape = false
++        for scalar in text.unicodeScalars {
++            if scalar.value < 0x20 || (afterHexEscape && scalar.isASCII && Character(scalar).isHexDigit) {
++                quoted += "\\x" + String(scalar.value, radix: 16)
++                afterHexEscape = true
++            } else {
++                if scalar == "\\" || scalar == "\"" {
++                    quoted += "\\"
++                }
++                quoted.unicodeScalars.append(scalar)
++                afterHexEscape = false
++            }
++        }
++        return quoted + "\""
++    }
++}
+diff --git a/Sources/ChiakiPersistence/Legacy/LegacySettingsImporter.swift b/Sources/ChiakiPersistence/Legacy/LegacySettingsImporter.swift
+new file mode 100644
+index 0000000..597555e
+--- /dev/null
++++ b/Sources/ChiakiPersistence/Legacy/LegacySettingsImporter.swift
+@@ -0,0 +1,225 @@
++import ChiakiModels
++import Foundation
++
++/// One registered console read from the classic Qt settings export.
++public struct LegacyRegisteredHost: Equatable, Sendable {
++    public let account: AccountID
++    public let hardwareID: HardwareID
++    public let firmware: ConsoleFirmware
++    public let name: String
++    public let address: String?
++    public let registrationKey: Data
++    public let remotePlayKey: Data
++    public let keyType: UInt32
++
++    public init(
++        account: AccountID,
++        hardwareID: HardwareID,
++        firmware: ConsoleFirmware,
++        name: String,
++        address: String?,
++        registrationKey: Data,
++        remotePlayKey: Data,
++        keyType: UInt32
++    ) {
++        self.account = account
++        self.hardwareID = hardwareID
++        self.firmware = firmware
++        self.name = name
++        self.address = address
++        self.registrationKey = registrationKey
++        self.remotePlayKey = remotePlayKey
++        self.keyType = keyType
++    }
++}
++
++public enum LegacySettingsParseFailure: Error, Equatable, Sendable {
++    case invalidEncoding
++    case missingAccountID
++    case noRegisteredHosts
++    case invalidHost(Int)
++}
++
++/// Reads the desktop `Settings::ExportSettings` format without linking Qt.
++public enum LegacySettingsImporter {
++    public static func parse(_ data: Data) throws(LegacySettingsParseFailure) -> [LegacyRegisteredHost] {
++        guard let text = String(data: data, encoding: .utf8) else {
++            throw .invalidEncoding
++        }
++        let values = lines(text)
++        guard let account = account(values["settings/psn_account_id"]) else {
++            throw .missingAccountID
++        }
++
++        var addresses: [Data: String] = [:]
++        for (_, fields) in rows("manual_hosts", in: values) {
++            if fields["registered"] == "true",
++               let mac = pairingBytes(fields["registered_mac"], count: HardwareID.byteCount),
++               let address = fields["host"], addresses[mac] == nil {
++                addresses[mac] = textValue(address)
++            }
++        }
++
++        var registered: [LegacyRegisteredHost] = []
++        let declaredSize = values["registered_hosts/size"].flatMap(Int.init)
++        for (index, fields) in rows("registered_hosts", in: values) {
++            if declaredSize != nil, index != registered.count + 1 {
++                throw .invalidHost(registered.count + 1)
++            }
++            guard let target = fields["target"].flatMap(Int.init),
++                  let name = fields["server_nickname"].map(textValue),
++                  let mac = pairingBytes(fields["server_mac"], count: HardwareID.byteCount),
++                  let hardwareID = HardwareID(bytes: mac),
++                  let registrationKey = pairingBytes(fields["rp_regist_key"], count: PairingCredentials.keyLength),
++                  let remotePlayKey = pairingBytes(fields["rp_key"], count: PairingCredentials.keyLength),
++                  let keyType = fields["rp_key_type"].flatMap(UInt32.init)
++            else {
++                throw .invalidHost(index)
++            }
++            let firmware = firmware(for: target)
++            registered.append(LegacyRegisteredHost(
++                account: account,
++                hardwareID: hardwareID,
++                firmware: firmware,
++                name: name.isEmpty ? firmware.kind.rawValue : name,
++                address: addresses[mac],
++                registrationKey: registrationKey,
++                remotePlayKey: remotePlayKey,
++                keyType: keyType
++            ))
++        }
++        if let declaredSize, registered.count < declaredSize {
++            throw .invalidHost(registered.count + 1)
++        }
++        guard !registered.isEmpty else { throw .noRegisteredHosts }
++        return registered
++    }
++
++    private static func lines(_ text: String) -> [String: String] {
++        var values: [String: String] = [:]
++        var section = ""
++        let spaces = CharacterSet(charactersIn: " \t")
++        for raw in text.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
++            let line = raw.trimmingCharacters(in: spaces)
++            guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix(";") else {
++                continue
++            }
++            if line.first == "[", line.last == "]" {
++                section = String(line.dropFirst().dropLast())
++                continue
++            }
++            let utf8 = line.utf8
++            guard let separator = utf8.firstIndex(of: UInt8(ascii: "=")) else {
++                continue
++            }
++            let key = String(decoding: utf8[..<separator], as: UTF8.self)
++                .trimmingCharacters(in: spaces).replacingOccurrences(of: "\\", with: "/")
++            let value = String(decoding: utf8[utf8.index(after: separator)...], as: UTF8.self)
++                .trimmingCharacters(in: spaces)
++            values[section.isEmpty ? key : "\(section)/\(key)"] = unescape(value)
++        }
++        return values
++    }
++
++    private static func rows(_ section: String, in values: [String: String]) -> [(Int, [String: String])] {
++        let size = values["\(section)/size"].map { Int($0) ?? 0 } ?? .max
++        var fields: [Int: [String: String]] = [:]
++        for (key, value) in values where key.hasPrefix(section + "/") {
++            let parts = key.split(separator: "/")
++            guard parts.count == 3, let index = Int(parts[1]), index > 0, index <= size else { continue }
++            fields[index, default: [:]][String(parts[2])] = value
++        }
++        return fields.sorted { $0.key < $1.key }
++    }
++
++    private static func account(_ value: String?) -> AccountID? {
++        guard let value else {
++            return nil
++        }
++        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        return AccountID(decimal: trimmed) ?? AccountID(base64: trimmed)
++    }
++
++    private static func firmware(for target: Int) -> ConsoleFirmware {
++        switch target {
++        case ..<900:
++            .ps4_8
++        case 900..<1000:
++            .ps4_9
++        case 1000..<1_000_000:
++            .ps4_10
++        default:
++            .ps5
++        }
++    }
++
++    private static func textValue(_ value: String) -> String {
++        let utf8 = value.utf8
++        if utf8.starts(with: "@@".utf8) {
++            return String(decoding: utf8.dropFirst(), as: UTF8.self)
++        }
++        let marker = "@String(".utf8
++        if utf8.starts(with: marker), utf8.last == UInt8(ascii: ")") {
++            return String(decoding: utf8.dropFirst(marker.count).dropLast(), as: UTF8.self)
++        }
++        return value
++    }
++
++    private static func pairingBytes(_ value: String?, count: Int) -> Data? {
++        guard let value, value.hasPrefix("@ByteArray("), value.hasSuffix(")") else { return nil }
++        let payload = value.utf16.dropFirst("@ByteArray(".utf16.count).dropLast()
++        guard payload.count == count else { return nil }
++        var data = Data()
++        for unit in payload {
++            guard let byte = UInt8(exactly: unit) else { return nil }
++            data.append(byte)
++        }
++        return data.contains { $0 != 0 } ? data : nil
++    }
++
++    /// QSettings unescapes individual UTF-16 code units before interpreting @ByteArray as Latin-1.
++    private static func unescape(_ value: String) -> String? {
++        let input = Array(value.unicodeScalars)
++        var result: [UInt16] = []
++        var quoted = false
++        var index = 0
++        while index < input.count {
++            let unit = input[index]
++            index += 1
++            if unit == "\"" {
++                quoted.toggle()
++            } else if unit == ";", !quoted {
++                break
++            } else if unit == ",", !quoted {
++                return nil // A QStringList cannot supply a scalar pairing field.
++            } else if unit != "\\" {
++                result.append(contentsOf: unit.utf16)
++            } else {
++                guard index < input.count else { return nil }
++                let code = input[index]
++                index += 1
++                if let escaped = escapeCodes[code] {
++                    result.append(escaped)
++                    continue
++                }
++                let radix: UInt16 = code == "x" ? 16 : 8
++                if radix == 8 { index -= 1 }
++                let start = index
++                var number: UInt16 = 0
++                while index < input.count, input[index].isASCII,
++                      let digit = Character(input[index]).hexDigitValue, digit < radix {
++                    number = number &* radix &+ UInt16(digit)
++                    index += 1
++                }
++                guard index > start else { return nil }
++                result.append(number)
++            }
++        }
++        return quoted ? nil : String(decoding: result, as: UTF16.self)
++    }
++
++    private static let escapeCodes: [Unicode.Scalar: UInt16] = [
++        "a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13,
++        "\"": 34, "'": 39, "?": 63, "\\": 92
++    ]
++}
+diff --git a/Sources/MenuFocus/Keyboard/ControllerKeyboardPresentation.swift b/Sources/MenuFocus/Keyboard/ControllerKeyboardPresentation.swift
+index e837d78..e774338 100644
+--- a/Sources/MenuFocus/Keyboard/ControllerKeyboardPresentation.swift
++++ b/Sources/MenuFocus/Keyboard/ControllerKeyboardPresentation.swift
+@@ -25,6 +25,7 @@ public struct ControllerKeyboardPresentation: ViewModifier {
+     private let allowsNewline: Bool
+     private let presentationRequest: Int
+     private let presentationWindow: PlatformWindow?
++    private let touchEntry: TouchKeyboardRequest?
+     private let onDismiss: ((Bool) -> Void)?
+     @Environment(\.menuNavigator) private var navigator
+     @Environment(\.touchKeyboard) private var touchKeyboard
+@@ -43,6 +44,7 @@ public struct ControllerKeyboardPresentation: ViewModifier {
+     ///   - allowsNewline: Whether the keyboard offers Return.
+     ///   - presentationRequest: Opens the keyboard each time it increases.
+     ///   - presentationWindow: The window to present over for a request, the key window when `nil`.
++    ///   - touchEntry: An editor request for fields with their own touch completion action.
+     ///   - onDismiss: Decides where focus goes when the keyboard closes; receives whether Done was chosen.
+     public init(
+         title: LocalizedStringResource,
+@@ -53,6 +55,7 @@ public struct ControllerKeyboardPresentation: ViewModifier {
+         allowsNewline: Bool,
+         presentationRequest: Int,
+         presentationWindow: PlatformWindow?,
++        touchEntry: TouchKeyboardRequest? = nil,
+         onDismiss: ((Bool) -> Void)?
+     ) {
+         self.title = title
+@@ -63,6 +66,7 @@ public struct ControllerKeyboardPresentation: ViewModifier {
+         self.allowsNewline = allowsNewline
+         self.presentationRequest = presentationRequest
+         self.presentationWindow = presentationWindow
++        self.touchEntry = touchEntry
+         self.onDismiss = onDismiss
+     }
+ 
+@@ -75,7 +79,7 @@ public struct ControllerKeyboardPresentation: ViewModifier {
+         return content
+         #if os(iOS)
+             .overlay {
+-                if let touchKeyboard, navigator?.inputMode.mode != .controller {
++                if let touchKeyboard, touchEntry != nil || navigator?.inputMode.mode != .controller {
+                     Color.clear
+                         .contentShape(.rect)
+                         .onTapGesture {
+@@ -121,8 +125,8 @@ public struct ControllerKeyboardPresentation: ViewModifier {
+             }
+     }
+ 
+-    private var touchRequest: TouchKeyboardRequest {
+-        TouchKeyboardRequest(
++    var touchRequest: TouchKeyboardRequest {
++        touchEntry ?? TouchKeyboardRequest(
+             title: title,
+             prompt: title,
+             text: $text,
+@@ -186,6 +190,7 @@ extension View {
+     ///   - allowsNewline: Whether the keyboard offers Return.
+     ///   - presentationRequest: Opens the keyboard each time it increases.
+     ///   - presentationWindow: The window to present over for a request, the key window when `nil`.
++    ///   - touchEntry: An editor request for fields with their own touch completion action.
+     ///   - onDismiss: Decides where focus goes when the keyboard closes; receives whether Done was chosen.
+     /// - Returns: The field with ``ControllerKeyboardPresentation`` applied.
+     public func controllerKeyboard(
+@@ -197,6 +202,7 @@ extension View {
+         allowsNewline: Bool = false,
+         presentationRequest: Int = 0,
+         presentationWindow: PlatformWindow? = nil,
++        touchEntry: TouchKeyboardRequest? = nil,
+         onDismiss: ((Bool) -> Void)? = nil
+     ) -> some View {
+         modifier(ControllerKeyboardPresentation(
+@@ -208,6 +214,7 @@ extension View {
+             allowsNewline: allowsNewline,
+             presentationRequest: presentationRequest,
+             presentationWindow: presentationWindow,
++            touchEntry: touchEntry,
+             onDismiss: onDismiss
+         ))
+     }
+diff --git a/Sources/MenuFocus/Keyboard/TouchKeyboard.swift b/Sources/MenuFocus/Keyboard/TouchKeyboard.swift
+index 8c4fdd8..8227206 100644
+--- a/Sources/MenuFocus/Keyboard/TouchKeyboard.swift
++++ b/Sources/MenuFocus/Keyboard/TouchKeyboard.swift
+@@ -38,9 +38,12 @@ public struct TouchKeyboardRequest: Identifiable {
+     /// Whether the value is hidden as it is typed.
+     public var secure: Bool
+ 
+-    /// Runs when editing finishes.
++    /// Runs when editing ends, including an outside dismissal.
+     public var finished: (() -> Void)?
+ 
++    /// Runs when the user chooses the keyboard's Done action.
++    public var done: (() -> Void)?
++
+     /// Creates a request.
+     ///
+     /// - Parameters:
+@@ -50,7 +53,8 @@ public struct TouchKeyboardRequest: Identifiable {
+     ///   - kind: The kind of text the field takes.
+     ///   - multiline: Whether Return starts a new line instead of finishing.
+     ///   - secure: Whether the value is hidden as it is typed.
+-    ///   - finished: Runs when editing finishes.
++    ///   - finished: Runs when editing ends, including an outside dismissal.
++    ///   - done: Runs when the user chooses Done.
+     public init(
+         title: LocalizedStringResource,
+         prompt: LocalizedStringResource,
+@@ -58,7 +62,8 @@ public struct TouchKeyboardRequest: Identifiable {
+         kind: Kind = .text,
+         multiline: Bool = false,
+         secure: Bool = false,
+-        finished: (() -> Void)? = nil
++        finished: (() -> Void)? = nil,
++        done: (() -> Void)? = nil
+     ) {
+         self.title = title
+         self.prompt = prompt
+@@ -67,6 +72,16 @@ public struct TouchKeyboardRequest: Identifiable {
+         self.multiline = multiline
+         self.secure = secure
+         self.finished = finished
++        self.done = done
++    }
++
++    /// Commits an explicit Done action or ends editing when the editor is dismissed.
++    public func finish(accepted: Bool) {
++        if accepted, let done {
++            done()
++        } else {
++            finished?()
++        }
+     }
+ }
+ 
+diff --git a/Tests/ChiakiCoreBridgeTests/Consoles/LegacySettingsSessionTests.swift b/Tests/ChiakiCoreBridgeTests/Consoles/LegacySettingsSessionTests.swift
+new file mode 100644
+index 0000000..01ab5fa
+--- /dev/null
++++ b/Tests/ChiakiCoreBridgeTests/Consoles/LegacySettingsSessionTests.swift
+@@ -0,0 +1,84 @@
++import ChiakiClientsLive
++import ChiakiCoreBridge
++import ChiakiModels
++import ChiakiPersistence
++import Foundation
++import Testing
++
++extension CoreSessionSuites {
++    @Suite struct LegacySettingsSessionTests {
++        let account = AccountID(value: 42)
++
++        func ini(_ hardware: HardwareID, address: String?, key: UInt8) -> Data {
++            LegacySettingsExporter.export(account: account, hosts: [
++                LegacyRegisteredHost(
++                    account: account, hardwareID: hardware, firmware: .ps5, name: "Desktop PS5",
++                    address: address, registrationKey: Data(repeating: 0x31, count: 16),
++                    remotePlayKey: Data(repeating: key, count: 16), keyType: 2
++                )
++            ])
++        }
++
++        @Test func importedPS5IsPairedInTheRunningCoreAndSurvivesRepeatImports() async throws {
++            let data = UserData.scratch()
++            defer { try? FileManager.default.removeItem(at: data.support.deletingLastPathComponent()) }
++            let service = AccountService(data: data, database: .liveValue)
++            defer { withExtendedLifetime(service) {} }
++            let hardware = try #require(HardwareID(hex: "AA1122334455"))
++
++            let address = "192.0.2.9"
++            let first = try await service.importLegacySettings(ini(hardware, address: address, key: 0x51)).get()
++            let repos = try await service.storage()
++            let profile = try #require(try repos.accounts.list().first)
++            #expect(first.imported == 1)
++            #expect(first.profileID == profile.id)
++            #expect(ConsoleBridge().isPaired(hardware, with: account))
++            #expect(try repos.consoles.playTarget(profile: profile.id, address: address).hardwareID == hardware)
++            let exported = try await service.exportLegacySettings(account: account).get()
++            let expected = try LegacySettingsImporter.parse(ini(hardware, address: address, key: 0x51))
++            #expect(try LegacySettingsImporter.parse(exported) == expected)
++            #expect(await service.exportLegacySettings(account: nil) == .failure(.noAccount))
++            #expect(await service.exportLegacySettings(account: AccountID(value: 43)) == .failure(.noRegisteredHosts))
++            #expect(ConsoleBridge().rename(hardware, to: "Living room"))
++
++            let repeated = try await service.importLegacySettings(ini(hardware, address: nil, key: 0x52)).get()
++            #expect(repeated.profileID == profile.id)
++            #expect(repeated.addressesMissing == 0)
++            #expect(try repos.accounts.list() == [profile])
++            let registered = try repos.consoles.registeredConsoles()
++            #expect(registered.count == 1)
++            #expect(registered.first?.name == "Living room")
++            #expect(registered.first?.address == address)
++            #expect(ConsoleBridge().everything().first?.address == address)
++            let updated = try #require(try repos.consoles.savedConsoles().pairings.first)
++            let replacedKey = updated.credentials.remotePlayKey.withUnsafeBytes { $0.first == 0x52 }
++            #expect(replacedKey)
++        }
++
++        @Test func importingOverAnExistingPairingPreservesItsInternetDeviceID() async throws {
++            let harness = try CoreSessionHarness()
++            defer { harness.remove() }
++            let hardware = try #require(HardwareID(hex: "AA1122334455"))
++            let device = try #require(ConsoleDeviceUID(bytes: [UInt8](repeating: 9, count: 32)))
++            try harness.addProfile(account)
++            try harness.repository.save(StoredConsole(
++                hardwareID: hardware, firmware: .ps5, name: "Home", nameSource: .renamed, address: nil
++            ))
++            try harness.repository.save(#require(harness.pairing(
++                account: account, console: hardware, keys: (0x31, 0x51), deviceUID: device
++            )))
++            let data = UserData.scratch()
++            defer { try? FileManager.default.removeItem(at: data.support.deletingLastPathComponent()) }
++            let database = harness.database
++            let service = AccountService(data: data, database: AppDatabaseClient(open: { _ in .success(database) }))
++            defer { withExtendedLifetime(service) {} }
++            let imported = try await service.importLegacySettings(ini(hardware, address: "192.0.2.9", key: 0x52)).get()
++            let target = try harness.repository.playTarget(
++                profile: imported.profileID, address: "", remoteDeviceID: Data(device.bytes)
++            )
++            #expect(target.hardwareID == hardware)
++            #expect(target.address == "192.0.2.9")
++            #expect(ConsoleBridge().isPaired(hardware, with: account))
++        }
++    }
++}
+diff --git a/Tests/ChiakiCoreBridgeTests/Support/CoreSessionHarness.swift b/Tests/ChiakiCoreBridgeTests/Support/CoreSessionHarness.swift
+index 87fc666..26c3515 100644
+--- a/Tests/ChiakiCoreBridgeTests/Support/CoreSessionHarness.swift
++++ b/Tests/ChiakiCoreBridgeTests/Support/CoreSessionHarness.swift
+@@ -49,7 +49,8 @@ struct CoreSessionHarness {
+         }
+     }
+ 
+-    func pairing(account: AccountID, console: HardwareID, keys: (UInt8, UInt8)) -> StoredPairing? {
++    func pairing(account: AccountID, console: HardwareID, keys: (UInt8, UInt8),
++                 deviceUID: ConsoleDeviceUID? = nil) -> StoredPairing? {
+         var registration = [UInt8](repeating: keys.0, count: PairingCredentials.keyLength)
+         var remotePlay = [UInt8](repeating: keys.1, count: PairingCredentials.keyLength)
+         guard let credentials = PairingCredentials(
+@@ -59,7 +60,7 @@ struct CoreSessionHarness {
+         ) else {
+             return nil
+         }
+-        return StoredPairing(account: account, console: console, credentials: credentials, deviceUID: nil)
++        return StoredPairing(account: account, console: console, credentials: credentials, deviceUID: deviceUID)
+     }
+ 
+     func remove() {
+diff --git a/Tests/ChiakiFeaturesTests/Playback/StreamFeatureTests.swift b/Tests/ChiakiFeaturesTests/Playback/StreamFeatureTests.swift
+index cc45f80..f813588 100644
+--- a/Tests/ChiakiFeaturesTests/Playback/StreamFeatureTests.swift
++++ b/Tests/ChiakiFeaturesTests/Playback/StreamFeatureTests.swift
+@@ -2,6 +2,8 @@ import ChiakiClients
+ import ChiakiModels
+ import ComposableArchitecture
+ import Foundation
++import MenuFocus
++import SwiftUI
+ import Testing
+ @testable import ChiakiFeatures
+ 
+@@ -170,6 +172,73 @@ private func cloudSource() -> StreamSource {
+     await store.receive(.stopped(firstSession, .left))
+ }
+ 
++@MainActor @Test func manualLoginPINDoneRetriesAndStartsTheSameStream() async {
++    let calls = StreamSessionCalls()
++    let submissions = LockIsolated<[StreamAccessPrompt]>([])
++    let store = calls.store {
++        $0.streamSession.submitAccessCode = { id, prompt, code in
++            #expect(id == firstSession)
++            submissions.withValue { $0.append(prompt) }
++            calls.codes.withValue { $0.append(code) }
++            return true
++        }
++    }
++    await store.send(.startConsole(account: account, console: console, route: .local))
++    await store.send(.event(firstSession, .accessRequested(.loginPIN(retry: false))))
++    await store.receive(.savedLoginPINMissing(UUID(1)))
++
++    var digits = "01"
++    var pending: Task<Void, Never>?
++    let editor = StreamAccessCodeOverlay.touchEntry(
++        title: "PIN",
++        text: Binding(get: { digits }, set: { digits = $0 }),
++        submit: { code in
++            pending = Task { _ = await store.send(.view(.submitAccessCode(code))) }
++        }
++    )
++    editor.finish(accepted: true)
++    #expect(pending == nil)
++    editor.text.wrappedValue = "0123"
++    editor.finish(accepted: false)
++    #expect(pending == nil)
++    #expect(store.state.access == .requested(.loginPIN(retry: false)))
++    editor.finish(accepted: true)
++    await pending?.value
++    await store.receive(.accessSubmitted(UUID(2), true))
++    #expect(store.state.status == .connecting)
++    await store.send(.view(.cancelAccess))
++    #expect(store.state.session.liveID == firstSession)
++
++    await store.send(.event(firstSession, .accessRequested(.loginPIN(retry: true))))
++    #expect(store.state.access == .requested(.loginPIN(retry: true)))
++    editor.text.wrappedValue = "0456"
++    editor.finish(accepted: true)
++    await pending?.value
++    await store.receive(.accessSubmitted(UUID(3), true))
++    editor.finish(accepted: true)
++    await pending?.value
++    await store.send(.event(firstSession, .firstFrame))
++    #expect(store.state.status == .playing)
++    #expect(calls.started.value == [firstSession])
++    #expect(calls.left.value.isEmpty)
++    #expect(calls.codes.value == [StreamAccessCode("0123")!, StreamAccessCode("0456")!])
++    #expect(submissions.value == [.loginPIN(retry: false), .loginPIN(retry: true)])
++    await store.send(.stop)
++    await store.receive(.stopped(firstSession, .left))
++}
++
++@MainActor @Test func cancelingTheLoginPINPromptLeavesTheActiveStream() async {
++    let calls = StreamSessionCalls()
++    let store = calls.store()
++    await store.send(.startConsole(account: account, console: console, route: .local))
++    await store.send(.event(firstSession, .accessRequested(.loginPIN(retry: false))))
++    await store.receive(.savedLoginPINMissing(UUID(1)))
++    await store.send(.view(.cancelAccess))
++    await store.receive(.stopped(firstSession, .left))
++    #expect(calls.left.value == [firstSession])
++    #expect(calls.codes.value.isEmpty)
++}
++
+ @MainActor @Test func aRejectedSavedLoginPINIsForgottenAndTheUserIsAsked() async {
+     let calls = StreamSessionCalls()
+     let cleared = LockIsolated(0)
+diff --git a/Tests/ChiakiFeaturesTests/Root/RootFeatureTests.swift b/Tests/ChiakiFeaturesTests/Root/RootFeatureTests.swift
+index a5d5f17..220b5b5 100644
+--- a/Tests/ChiakiFeaturesTests/Root/RootFeatureTests.swift
++++ b/Tests/ChiakiFeaturesTests/Root/RootFeatureTests.swift
+@@ -123,6 +123,45 @@ private func libraryState() -> RootFeature.State {
+     }
+ }
+ 
++@MainActor @Test func aDesktopImportSelectsItsAccountAndShowsItsPlayableConsole() async {
++    let previous = AccountProfile(id: UUID(), name: "Previous", method: .accountID, accountID: .init(value: 1))
++    let profile = AccountProfile(id: accountID, name: "Imported", method: .accountID, accountID: .init(value: 2))
++    let pairing = RegisteredConsole(
++        hardwareID: "AA1122334455", id: consoleID, name: "Living Room", accountID: profile.id,
++        address: console.address, ps5: true, remoteDeviceID: nil
++    )
++    let stale = OperationID()
++    var initial = RootFeature.State(route: .welcome)
++    initial.library.mobile.page = .settings(.about)
++    initial.accounts = .init(loaded: [previous])
++    initial.appData.restoreProfiles([.init(previous)])
++    initial.restoringSelection = stale
++    let store = rootStore(initial)
++    store.dependencies.consoles.pairings = { .success([pairing]) }
++    store.dependencies.consoles.pairingChanges = { AsyncStream { $0.finish() } }
++    let selected = LockIsolated<UUID?>(nil)
++    store.dependencies.accounts.selectAccount = { id in
++        selected.setValue(id)
++        return true
++    }
++    await store.send(.legacySettingsImported(.init(
++        imported: 1, skipped: 0, addressesMissing: 0, profileID: profile.id, profiles: [previous, profile]
++    )))
++    await store.receive(\.consoleCatalog.delegate.loaded)
++    await store.send(.activeAccountRestored(stale, previous.id))
++    #expect(store.state.route == .library)
++    #expect(store.state.library.mobile.page == .home)
++    #expect(store.state.accounts.accounts == [previous, profile])
++    #expect(store.state.selectedAccount == profile.id)
++    #expect(store.state.registrations.map(\.console.id) == [consoleID])
++    await store.finish()
++    #expect(selected.value == profile.id)
++    let target = RegistrationFlow.Registration(pairing).console
++    await store.send(.view(.selectConsole(target)))
++    await store.send(.view(.play(.local)))
++    await store.receive(.stream(.startConsole(account: profile.id, console: target, route: .local)))
++}
++
+ @MainActor @Test func launchingShowsTheWelcomeScreenWhenTheAccountsCannotBeRead() async {
+     let store = rootStore(RootFeature.State())
+     await store.send(.accounts(.delegate(.loadFailed))) {
+diff --git a/Tests/ChiakiPersistenceTests/LegacySettingsImporterTests.swift b/Tests/ChiakiPersistenceTests/LegacySettingsImporterTests.swift
+new file mode 100644
+index 0000000..13b2c62
+--- /dev/null
++++ b/Tests/ChiakiPersistenceTests/LegacySettingsImporterTests.swift
+@@ -0,0 +1,180 @@
++import Foundation
++import Testing
++@testable import ChiakiModels
++@testable import ChiakiPersistence
++
++@Test
++func importsRegisteredConsoleFieldsFromQtSettingsExport() throws {
++    let mac = encodedBytes([0x01, 0x23, 0x45, 0x67, 0x89, 0xab])
++    let registrationKey = encodedBytes(Array(0x10 ... 0x1f))
++    let remotePlayKey = encodedBytes(Array(0xa0 ... 0xaf))
++    let ini = """
++    [settings]
++    psn_account_id=123456789
++
++    [registered_hosts]
++    1\\target=1000100
++    1\\server_nickname=\u{301}Living room
++    1\\server_mac=\(mac)
++    1\\rp_regist_key=\(registrationKey)
++    1\\rp_key_type=3
++    1\\rp_key=\(remotePlayKey)
++    size=1
++
++    [manual_hosts]
++    1\\host=192.168.1.50
++    1\\registered=true
++    1\\registered_mac=\(mac)
++    size=1
++    """
++
++    let hosts = try LegacySettingsImporter.parse(Data(ini.utf8))
++
++    #expect(hosts.count == 1)
++    let host = try #require(hosts.first)
++    #expect(host.account.decimal == "123456789")
++    #expect(host.hardwareID.hex == "0123456789ab")
++    #expect(host.firmware == .ps5)
++    #expect(host.name == "\u{301}Living room")
++    #expect(host.address == "192.168.1.50")
++    #expect(host.registrationKey == Data([UInt8](0x10 ... 0x1f)))
++    #expect(host.remotePlayKey == Data([UInt8](0xa0 ... 0xaf)))
++    #expect(host.keyType == 3)
++}
++
++@Test
++func rejectsAnExportWithoutRegisteredHosts() {
++    let ini = """
++    [settings]
++    psn_account_id=123456789
++    """
++
++    #expect(throws: LegacySettingsParseFailure.noRegisteredHosts) {
++        try LegacySettingsImporter.parse(Data(ini.utf8))
++    }
++}
++
++@Test
++func importsQtEscapesWithoutChangingPairingBytes() throws {
++    let ini = #"""
++    [settings]
++    psn_account_id="AQIDBAUGBwg="
++    [registered_hosts]
++    1\target=1000100
++    1\server_nickname="  客厅 🎮 \"A\";=,\\  "
++    1\server_mac="@ByteArray(\0\x31\x1!;,)"
++    1\rp_regist_key=@ByteArray(01234567\0\0\0\0\0\0\0\0)
++    1\rp_key_type=3
++    1\rp_key="@ByteArray(\a\b\t\n\v\f\r\"\\,;=)\x7f\x80\xff)"
++    size=1
++    [manual_hosts]
++    1\host=Unlinked
++    1\registered=false
++    1\registered_mac="@ByteArray(\0\x31\x1!;,)"
++    2\host=@@ByteArray(literal)
++    2\registered=true
++    2\registered_mac="@ByteArray(\0\x31\x1!;,)"
++    size=2
++    """#
++    let hosts = try LegacySettingsImporter.parse(Data(ini.utf8))
++    let host = try #require(hosts.first)
++    #expect(host.name == "  客厅 🎮 \"A\";=,\\  ")
++    #expect(host.address == "@ByteArray(literal)")
++    #expect(host.hardwareID.bytes == [0, 0x31, 1, 0x21, 0x3b, 0x2c])
++    #expect(host.registrationKey == Data("01234567".utf8) + Data(repeating: 0, count: 8))
++    #expect(host.remotePlayKey == Data([7, 8, 9, 10, 11, 12, 13, 34, 92, 44, 59, 61, 41, 127, 128, 255]))
++}
++
++@Test
++func rejectsMalformedPairingAlongsideAValidHost() {
++    let ini = #"""
++    [settings]
++    psn_account_id=123456789
++    [registered_hosts]
++    1\target=1000100
++    1\server_nickname=Valid
++    1\server_mac=@ByteArray(123456)
++    1\rp_regist_key=@ByteArray(1234567890123456)
++    1\rp_key_type=3
++    1\rp_key=@ByteArray(1234567890123456)
++    2\target=1000100
++    size=2
++    """#
++    #expect(throws: LegacySettingsParseFailure.invalidHost(2)) {
++        try LegacySettingsImporter.parse(Data(ini.utf8))
++    }
++    let missingRow = ini.replacingOccurrences(of: #"2\target=1000100"#, with: "")
++    #expect(throws: LegacySettingsParseFailure.invalidHost(2)) {
++        try LegacySettingsImporter.parse(Data(missingRow.utf8))
++    }
++}
++
++@Test
++func ignoresRowsOutsideTheQtArraySize() {
++    let ini = #"""
++    [settings]
++    psn_account_id=123456789
++    [registered_hosts]
++    size=0
++    1\target=1000100
++    1\server_nickname=Removed
++    1\server_mac=@ByteArray(123456)
++    1\rp_regist_key=@ByteArray(1234567890123456)
++    1\rp_key_type=3
++    1\rp_key=@ByteArray(1234567890123456)
++    """#
++    #expect(throws: LegacySettingsParseFailure.noRegisteredHosts) {
++        try LegacySettingsImporter.parse(Data(ini.utf8))
++    }
++}
++
++@Test(arguments: ["server_mac", "rp_regist_key", "rp_key"])
++func rejectsBlankPairingMaterialBeforeImport(_ field: String) {
++    let ini = #"""
++    [settings]
++    psn_account_id=123456789
++    [registered_hosts]
++    1\target=1000100
++    1\server_nickname=Console
++    1\server_mac=@ByteArray(123456)
++    1\rp_regist_key=@ByteArray(1234567890123456)
++    1\rp_key=@ByteArray(1234567890123456)
++    1\rp_key_type=3
++    size=1
++    """#
++    let original = field == "server_mac" ? "123456" : "1234567890123456"
++    let blank = String(repeating: #"\0"#, count: original.count)
++    let invalid = ini.replacingOccurrences(
++        of: "\(field)=@ByteArray(\(original))", with: "\(field)=@ByteArray(\(blank))"
++    )
++    #expect(throws: LegacySettingsParseFailure.invalidHost(1)) {
++        try LegacySettingsImporter.parse(Data(invalid.utf8))
++    }
++}
++
++@Test
++func exportsRegisteredConsoleInQtCompatibleFormat() throws {
++    let host = LegacyRegisteredHost(
++        account: AccountID(decimal: "123456789")!,
++        hardwareID: HardwareID(hex: "0123456789ab")!,
++        firmware: .ps5,
++        name: "@ByteArray(客厅, 🎮; \"A\"=\\)",
++        address: "  Living\nroom\t  ",
++        registrationKey: Data([0, 0x31, 0xf1, 0x61, 0x62, 0x2c, 0x3b, 0x22, 0x5c, 0x3d, 1, 2, 3, 4, 5, 6]),
++        remotePlayKey: Data([UInt8](0 ... 15)),
++        keyType: 3
++    )
++
++    let exported = LegacySettingsExporter.export(account: host.account, hosts: [host])
++    let text = String(decoding: exported, as: UTF8.self)
++    #expect(text.contains("this_profile=chiaki-ng-iPad\n"))
++    #expect(!text.contains("console_pin="))
++    #expect(!text.contains("\\ap_name="))
++    let imported = try LegacySettingsImporter.parse(exported)
++
++    #expect(imported == [host])
++}
++
++private func encodedBytes(_ bytes: [UInt8]) -> String {
++    "@ByteArray(" + bytes.map { String(format: "\\x%02x", $0) }.joined() + ")"
++}
+diff --git a/Tests/MenuFocusTests/ControllerKeyboardPresentationTests.swift b/Tests/MenuFocusTests/ControllerKeyboardPresentationTests.swift
+new file mode 100644
+index 0000000..acacc9b
+--- /dev/null
++++ b/Tests/MenuFocusTests/ControllerKeyboardPresentationTests.swift
+@@ -0,0 +1,33 @@
++import SwiftUI
++import Testing
++@testable import MenuFocus
++
++@MainActor
++struct ControllerKeyboardPresentationTests {
++    @Test func touchKeyboardDoneReportsAnAcceptedDismissal() {
++        var commits = 0
++        var controllerDismissals = 0
++        let entry = TouchKeyboardRequest(title: "Code", prompt: "Code", text: .constant("1234"), done: {
++            commits += 1
++        })
++        let modifier = ControllerKeyboardPresentation(
++            title: "Code",
++            text: .constant("1234"),
++            isFocused: true,
++            secure: true,
++            numberPad: true,
++            allowsNewline: false,
++            presentationRequest: 0,
++            presentationWindow: nil,
++            touchEntry: entry,
++            onDismiss: { _ in controllerDismissals += 1 }
++        )
++
++        let request = modifier.touchRequest
++        request.finish(accepted: false)
++        #expect(commits == 0)
++        request.finish(accepted: true)
++        #expect(commits == 1)
++        #expect(controllerDismissals == 0)
++    }
++}
+diff --git a/lib/CMakeLists.txt b/lib/CMakeLists.txt
+index 9492a1d..f67692a 100644
+--- a/lib/CMakeLists.txt
++++ b/lib/CMakeLists.txt
+@@ -36,7 +36,7 @@ if(LIBCHIAKING_KAKUSAN)
+ endif()
+ set(chiaki_kakusan_definition CHIAKI_KAKUSAN=$<BOOL:${LIBCHIAKING_KAKUSAN}>)
+ target_compile_definitions(ChiakiBridge PUBLIC ${chiaki_kakusan_definition})
+-target_include_directories(ChiakiBridge PUBLIC bridge bridge/include)
++target_include_directories(ChiakiBridge PUBLIC bridge bridge/include PRIVATE chiaki-ng-core)
+ target_compile_features(ChiakiBridge PUBLIC cxx_std_20)
+ target_link_libraries(ChiakiBridge PUBLIC SDL3::SDL3 libchiaking::default_platform libchiaking::chiaki_ng libchiaking::libchiaking
+     libchiaking::media_opus "-framework CoreVideo")
+diff --git a/lib/bridge/consoles/pairing_bridge.cpp b/lib/bridge/consoles/pairing_bridge.cpp
+index cbd1cbf..8e783fc 100644
+--- a/lib/bridge/consoles/pairing_bridge.cpp
++++ b/lib/bridge/consoles/pairing_bridge.cpp
+@@ -6,6 +6,7 @@
+ #include "chiaki_bridge/consoles.hpp"
+ #include "console_ids.hpp"
+ #include "opened.hpp"
++#include "src/core/consoles/adapters/roster/console_facts.hpp"
+ 
+ namespace chiaki_bridge {
+ 
+@@ -16,6 +17,45 @@ using libchiaking::consoles::Host;
+ using libchiaking::consoles::PairingPin;
+ using libchiaking::consoles::PairingProgress;
+ 
++auto PairingBridge::import_registration(
++    const Bytes& account_id, const ConsoleFacts& console,
++    const void* registration_key, const void* remote_play_key,
++    std::size_t key_size, std::uint32_t key_type) -> PairingOutcome {
++  namespace consoles = libchiaking::consoles;
++  using Keys = consoles::PairingKeys;
++  using Failure = consoles::PairingFailure;
++  return Boundary::fenced(PairingOutcome::refused(PairingRefusal::core_closed), [&] {
++    const auto opened = Opened::shared();
++    if (!opened) return PairingOutcome::refused(PairingRefusal::core_closed);
++    const auto user = opened->user(account_id);
++    if (!user) return PairingOutcome::refused(PairingRefusal::unknown_user);
++    const auto hardware = ConsoleIds::hardware_of(console.hardware_id);
++    if (!hardware || !registration_key || !remote_play_key ||
++        key_size != Keys::registration_key_size || key_size != Keys::remote_play_key_size)
++      return PairingOutcome::failed(Failure{Failure::Reason::malformed});
++    auto keys = Keys::create(
++        std::span<const std::byte, Keys::registration_key_size>{
++            static_cast<const std::byte*>(registration_key), key_size},
++        std::span<const std::byte, Keys::remote_play_key_size>{
++            static_cast<const std::byte*>(remote_play_key), key_size}, key_type);
++    if (!keys) return PairingOutcome::failed(Failure{Failure::Reason::malformed});
++    const consoles::Firmware firmware{console.firmware};
++    const auto held = opened->consoles().find(*hardware);
++    if (held && held->generation() != firmware.generation())
++      return PairingOutcome::failed(Failure{Failure::Reason::malformed});
++    std::optional<Host> at;
++    if (console.address) {
++      auto host = Host::create(*console.address, firmware.generation());
++      if (host) at = std::move(host.value());
++    }
++    auto name = consoles::ConsoleName::create(console.name, consoles::ConsoleName::Source::pairing);
++    auto kept = consoles::ConsoleFacts{opened->consoles()}.paired(
++        *user, {*hardware, firmware, std::move(name), std::move(*keys)}, at);
++    if (!kept) return PairingOutcome::failed(Failure{Failure::Reason::not_saved});
++    return PairingOutcome::paired(CoreSession::facts_of(*kept.value()));
++  });
++}
++
+ PairingBridge::Steps::Steps(PairingProgressWatcher watcher,
+                             void* context) noexcept
+     : watcher_(watcher), context_(context) {}
+diff --git a/lib/bridge/include/chiaki_bridge/consoles.hpp b/lib/bridge/include/chiaki_bridge/consoles.hpp
+index 33f8ed7..48bc8cd 100644
+--- a/lib/bridge/include/chiaki_bridge/consoles.hpp
++++ b/lib/bridge/include/chiaki_bridge/consoles.hpp
+@@ -92,6 +92,9 @@ using PairingProgressWatcher = void (*)(
+ 
+ class PairingBridge {
+  public:
++  static auto import_registration(const Bytes& account_id, const ConsoleFacts& console,
++                                  const void* registration_key, const void* remote_play_key,
++                                  std::size_t key_size, std::uint32_t key_type) -> PairingOutcome;
+   static auto pair_at_home(const Request& request, const Bytes& account_id,
+                            const std::string& address,
+                            libchiaking::consoles::Generation generation,
+diff --git a/Scripts/build-ios.sh b/Scripts/build-ios.sh
+index 36fc9d5..3094eaa 100755
+--- a/Scripts/build-ios.sh
++++ b/Scripts/build-ios.sh
+@@ -29,6 +29,22 @@ fi
+ sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path)"
+ scratch_path="$project_dir/.build/$platform"
+ swift_flags=()
++if [[ "$platform" == ios-simulator ]]; then
++    sim_app_id="SIMULATOR0.${IOS_BUNDLE_ID:-io.github.chiaki-ng.chiaki-ng}"
++    if [[ ! "$sim_app_id" =~ '^[A-Za-z0-9.-]+$' ]]; then
++        echo 'Invalid simulator bundle identifier' >&2
++        exit 1
++    fi
++    entitlement_dir="$scratch_path/entitlements/$sim_app_id"
++    mkdir -p "$entitlement_dir"
++    entitlements="$entitlement_dir/ChiakiNG.xcent"
++    plutil -create xml1 "$entitlements"
++    /usr/libexec/PlistBuddy -c "Add :application-identifier string $sim_app_id" \
++        -c 'Add :keychain-access-groups array' -c "Add :keychain-access-groups:0 string $sim_app_id" "$entitlements"
++    /usr/bin/derq query -f xml -i "$entitlements" -o "$entitlements.der" --raw
++    swift_flags+=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$entitlements"
++        -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __ents_der -Xlinker "$entitlements.der")
++fi
+ if [[ "${CHIAKI_APP_STORE:-0}" == 1 ]]; then
+     scratch_path="$project_dir/.build/app-store-$platform"
+     swift_flags=(-Xswiftc -DCHIAKI_APP_STORE)
+diff --git a/Tools/Packaging/verify-ios.py b/Tools/Packaging/verify-ios.py
+index 1df1d3b..1c713fa 100644
+--- a/Tools/Packaging/verify-ios.py
++++ b/Tools/Packaging/verify-ios.py
+@@ -1,4 +1,5 @@
+ from pathlib import Path
++import plistlib
+ import re
+ import subprocess
+ import sys
+@@ -25,6 +26,19 @@ for binary in binaries:
+         failures.append(f"{binary.name}: built for {' '.join(architectures)}, not arm64")
+         continue
+     commands = subprocess.check_output(["otool", "-l", str(binary)], text=True)
++    if sys.argv[1] == "ios-simulator" and binary.name == "ChiakiNG" and binary.parent.suffix == ".app":
++        section = re.search(r"sectname __entitlements\s+segname __TEXT\s+addr \S+\s+size (0x[\da-f]+)\s+offset (\d+)", commands)
++        if section and "sectname __ents_der" in commands:
++            with binary.open("rb") as executable:
++                executable.seek(int(section[2]))
++                entitlements = plistlib.loads(executable.read(int(section[1], 16)).rstrip(b"\0"))
++            with (binary.parent / "Info.plist").open("rb") as info:
++                bundle = plistlib.load(info)["CFBundleIdentifier"]
++            identifier = entitlements.get("application-identifier", "")
++            if not identifier.endswith("." + bundle) or entitlements.get("keychain-access-groups") != [identifier]:
++                failures.append("ChiakiNG: missing its private simulator Keychain group")
++        else:
++            failures.append("ChiakiNG: missing simulated Keychain entitlements")
+     builds = re.findall(r"LC_BUILD_VERSION\s+cmdsize\s+\d+\s+platform\s+(\d+)\s+minos\s+([\d.]+)", commands)
+     if not builds:
+         failures.append(f"{binary.name}: missing deployment metadata")

@@ -1,0 +1,22 @@
+name: ChiakiUIHarness
+options:
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  ChiakiUIHarness:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.chiaki-ng.settings-ui-tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  ChiakiUIHarness:
+    build:
+      targets:
+        ChiakiUIHarness: all
+    test:
+      targets:
+        - name: ChiakiUIHarness

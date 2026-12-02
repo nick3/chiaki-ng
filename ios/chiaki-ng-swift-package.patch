@@ -1,0 +1,44 @@
+diff --git a/Package.swift b/Package.swift
+index ed12082..fa88187 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -78,8 +78,28 @@ let coreLinkage: [LinkerSetting] = [
+     ])
+ ]
+ 
+-let generatedSwiftHeaderPath = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+-    .appendingPathComponent(".build/out/Intermediates.noindex/GeneratedModuleMaps").path
++let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++let swiftScratchDirectory: String
++let generatedModuleMapPlatform: String
++if ProcessInfo.processInfo.environment["CHIAKI_APP_STORE"] == "1" {
++    swiftScratchDirectory = ".build/app-store-\(corePlatform)"
++} else {
++    swiftScratchDirectory = ".build/\(corePlatform)"
++}
++switch corePlatform {
++case "ios":
++    generatedModuleMapPlatform = "iphoneos"
++case "ios-simulator":
++    generatedModuleMapPlatform = "iphonesimulator"
++default:
++    generatedModuleMapPlatform = "macos"
++}
++let generatedSwiftHeaderPath = packageRoot
++    .appendingPathComponent(swiftScratchDirectory)
++    .appendingPathComponent(
++        "out/Intermediates.noindex/GeneratedModuleMaps"
++            + (generatedModuleMapPlatform == "macos" ? "" : "-\(generatedModuleMapPlatform)")
++    ).path
+ 
+ let cxxVisibleSwift: [SwiftSetting] = [
+     .unsafeFlags(["-Xfrontend", "-clang-header-expose-decls=all-public"])
+@@ -254,7 +274,7 @@ let package = Package(
+         .testTarget(
+             name: "ChiakiCoreBridgeTests",
+             dependencies: [
+-                "ChiakiCoreBridge", "ChiakiStoreAdapters", "ChiakiPersistence", "ChiakiModels",
++                "ChiakiCoreBridge", "ChiakiClientsLive", "ChiakiStoreAdapters", "ChiakiPersistence", "ChiakiModels",
+                 "ChiakiBridge", "ChiakiTestSupport"
+             ],
+             swiftSettings: coreInterop + kakusan

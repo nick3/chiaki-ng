@@ -5,6 +5,8 @@
 
 An open source PlayStation remote play project serving as the next-generation of Chiaki with improvements and ongoing support now that the original Chiaki project is in maintenance mode only. [Click here to see the accompanying site for documentation, updates and more](https://chiaki-ng.github.io/chiaki-ng/).
 
+This checkout also includes a native Swift client for iPadOS and Apple Silicon Macs. [Build the iPad IPA and macOS app](ios/README.md).
+
 ## Discord
 [chiaki-ng community Discord](https://discord.gg/tAMbRuwXDH)
 

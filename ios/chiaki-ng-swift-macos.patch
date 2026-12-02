@@ -1,0 +1,153 @@
+diff --git a/Scripts/run-app.sh b/Scripts/run-app.sh
+index f81f4be..f0d3862 100755
+--- a/Scripts/run-app.sh
++++ b/Scripts/run-app.sh
+@@ -72,11 +72,22 @@ cat > "$app_dir/Contents/Info.plist" <<'PLIST'
+ <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
+ <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>kakusan</string></array></dict>
+ </dict></array>
++<key>UTImportedTypeDeclarations</key><array><dict>
++<key>UTTypeIdentifier</key><string>io.github.chiaki-ng.desktop-settings</string>
++<key>UTTypeDescription</key><string>chiaki-ng desktop settings</string>
++<key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
++<key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>ini</string></array></dict>
++</dict></array>
+ <key>CFBundleDocumentTypes</key><array><dict>
+ <key>CFBundleTypeName</key><string>Kakusan invitation or reply</string>
+ <key>CFBundleTypeRole</key><string>Viewer</string>
+ <key>LSHandlerRank</key><string>Owner</string>
+ <key>LSItemContentTypes</key><array><string>io.github.chiaki-ng.kakusan</string></array>
++</dict><dict>
++<key>CFBundleTypeName</key><string>chiaki-ng desktop settings</string>
++<key>CFBundleTypeRole</key><string>Viewer</string>
++<key>LSHandlerRank</key><string>Alternate</string>
++<key>LSItemContentTypes</key><array><string>io.github.chiaki-ng.desktop-settings</string></array>
+ </dict></array>
+ <key>CFBundleURLTypes</key><array><dict>
+ <key>CFBundleURLName</key><string>BUNDLE_ID.stream</string>
+@@ -118,7 +129,7 @@ if [[ "$app_store" != 1 ]]; then
+     printf '%s\n' "$build_number" > "$build_counter"
+ fi
+ if [[ "${CHIAKI_KAKUSAN:-0}" == 0 ]]; then
+-    /usr/libexec/PlistBuddy -c "Delete :UTExportedTypeDeclarations" -c "Delete :CFBundleDocumentTypes" \
++    /usr/libexec/PlistBuddy -c "Delete :UTExportedTypeDeclarations" -c "Delete :CFBundleDocumentTypes:0" \
+         "$app_dir/Contents/Info.plist"
+ fi
+ if [[ -n "$version_tag" ]]; then
+diff --git a/Sources/ChiakiFeatures/Accounts/WelcomeView.swift b/Sources/ChiakiFeatures/Accounts/WelcomeView.swift
+index bc2d73c..11adebb 100644
+--- a/Sources/ChiakiFeatures/Accounts/WelcomeView.swift
++++ b/Sources/ChiakiFeatures/Accounts/WelcomeView.swift
+@@ -16,14 +16,10 @@ struct WelcomeView: View {
+ 
+     /// The view: the choices alone, beside the logo the entry screen draws.
+     var body: some View {
+-        #if os(iOS)
+-            VStack(spacing: 14) {
+-                FlowTileRow(choices, focusedAction: focusedAction)
+-                MobileLegacySettingsSheetButton()
+-            }
+-        #else
++        VStack(spacing: 14) {
+             FlowTileRow(choices, focusedAction: focusedAction)
+-        #endif
++            MobileLegacySettingsSheetButton()
++        }
+     }
+ 
+     /// The tiles, left to right: the PSN sign-in first, then the account id route, then joining a game and
+diff --git a/Sources/ChiakiFeatures/Mobile/MobileLegacySettingsTransfer.swift b/Sources/ChiakiFeatures/Mobile/MobileLegacySettingsTransfer.swift
+index 460fbef..b23fe6e 100644
+--- a/Sources/ChiakiFeatures/Mobile/MobileLegacySettingsTransfer.swift
++++ b/Sources/ChiakiFeatures/Mobile/MobileLegacySettingsTransfer.swift
+@@ -138,7 +138,11 @@ struct MobileLegacySettingsSheet: View {
+                 }
+             }
+         }
+-        .presentationDetents([.medium, .large])
++        #if os(macOS)
++            .frame(minWidth: 460, idealWidth: 520, minHeight: 300, idealHeight: 340)
++        #else
++            .presentationDetents([.medium, .large])
++        #endif
+         .interactiveDismissDisabled(busy)
+         .fileImporter(isPresented: $picking, allowedContentTypes: [.desktopINI, .data]) { result in
+             switch result {
+@@ -147,7 +151,7 @@ struct MobileLegacySettingsSheet: View {
+             }
+         }
+         .fileExporter(isPresented: $exporting, document: document, contentTypes: [.desktopINI],
+-                      defaultFilename: "chiaki-ng-iPad.ini") { result in
++                      defaultFilename: Self.exportFilename) { result in
+             document = nil
+             switch result {
+             case .success: report(.desktopTransferExported)
+@@ -157,6 +161,12 @@ struct MobileLegacySettingsSheet: View {
+         .fileDialogDefaultDirectory(.documentsDirectory)
+     }
+ 
++    #if os(macOS)
++        private static let exportFilename = "chiaki-ng-Mac.ini"
++    #else
++        private static let exportFilename = "chiaki-ng-iPad.ini"
++    #endif
++
+     private func report(_ message: LocalizedStringResource, error: Bool = false) {
+         failed = error
+         feedback = message
+diff --git a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+index 85d730e..9269bb9 100644
+--- a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
++++ b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+@@ -13813,8 +13813,8 @@
+     "desktop.transfer.security" : {
+       "extractionState" : "manual",
+       "localizations" : {
+-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use an INI exported by chiaki-ng on Mac or PC. Exports contain unencrypted pairing keys for this account. Keep them private. Importing on desktop replaces the chiaki-ng-iPad profile, not the default profile." } },
+-        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请选择 Mac 或 PC 上 chiaki-ng 导出的 INI。导出文件含当前账户的明文配对密钥，请勿公开分享。导回桌面端时会替换 chiaki-ng-iPad 配置，不会替换默认配置。" } }
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose a chiaki-ng pairing INI. Exports contain unencrypted pairing keys for this account. Keep them private. Importing this export into the classic Qt client replaces its chiaki-ng-iPad profile. Your default profile is preserved." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请选择 chiaki-ng 导出的配对 INI 文件。导出文件含当前账户的明文配对密钥，请妥善保管。将导出文件导入经典 Qt 客户端时，会覆盖其中的 chiaki-ng-iPad 配置。默认配置会保留。" } }
+       }
+     },
+     "desktop.transfer.imported" : {
+diff --git a/Sources/ChiakiFeatures/Root/RootView.swift b/Sources/ChiakiFeatures/Root/RootView.swift
+index 43ca084..57f0334 100644
+--- a/Sources/ChiakiFeatures/Root/RootView.swift
++++ b/Sources/ChiakiFeatures/Root/RootView.swift
+@@ -133,20 +133,18 @@ public struct RootView: View {
+             .environment(\.virtualGamepad, store.scope(state: \.virtualGamepad, action: \.virtualGamepad))
+         #if os(iOS)
+             .mobileTextEntryStage()
++        #endif
+             .environment(\.openSettingsTransfer, { settingsTransfer = DesktopSettingsPresentation() })
+             .sheet(item: $settingsTransfer) { presentation in
+                 MobileLegacySettingsSheet(account: legacySettingsAccount, file: presentation.file) { result in
+                     store.send(.legacySettingsImported(result))
+                 }
+             }
+-        #endif
+             .onOpenURL { url in
+-                #if os(iOS)
+-                    if url.isFileURL, url.pathExtension.lowercased() == "ini" {
+-                        settingsTransfer = DesktopSettingsPresentation(file: url)
+-                        return
+-                    }
+-                #endif
++                if url.isFileURL, url.pathExtension.lowercased() == "ini" {
++                    settingsTransfer = DesktopSettingsPresentation(file: url)
++                    return
++                }
+                 openOtherURL(url)
+             }
+     }
+@@ -513,7 +511,9 @@ private struct RootLibraryScreen: View {
+ 
+     private var classic: some View {
+         VStack(spacing: 18) {
+-            #if os(iOS)
++            #if os(macOS)
++                MobileLegacySettingsSheetButton()
++            #else
+                 if layout.touch {
+                     MobileLegacySettingsSheetButton()
+                 }

@@ -1,0 +1,21 @@
+diff --git a/Scripts/run-app.sh b/Scripts/run-app.sh
+--- a/Scripts/run-app.sh
++++ b/Scripts/run-app.sh
+@@ -16,7 +16,7 @@
+     *) echo 'CONFIGURATION must be debug or release' >&2; exit 1 ;;
+ esac
+ app_store="${CHIAKI_APP_STORE:-0}"
+-swift_flags=()
++swift_flags=(--scratch-path "$project_dir/.build/macos")
+ app_dir="$project_dir/.build/chiaki-ng.app"
+ if [[ "$app_store" == 1 ]]; then
+     if [[ "$configuration" != release ]]; then
+@@ -24,7 +24,7 @@
+         exit 1
+     fi
+     bundle_id=io.github.chiaki-ng.chiaki-ng.appstore
+-    swift_flags=(--scratch-path "$project_dir/.build/app-store" -Xswiftc -DCHIAKI_APP_STORE)
++    swift_flags=(--scratch-path "$project_dir/.build/app-store-macos" -Xswiftc -DCHIAKI_APP_STORE)
+     app_dir="$project_dir/.build/app-store/chiaki-ng.app"
+ fi
+ version_tag="${CHIAKI_VERSION_TAG:-}"
