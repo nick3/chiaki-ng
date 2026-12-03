@@ -1,0 +1,1680 @@
+diff --git a/Sources/ChiakiClientsLive/Stream/StreamTuning.swift b/Sources/ChiakiClientsLive/Stream/StreamTuning.swift
+index ee162c1c3062fb87558cc1723499bfc7422d32a2..7e251893e53c13bf609c8bacfff172b83eee73f7 100644
+--- a/Sources/ChiakiClientsLive/Stream/StreamTuning.swift
++++ b/Sources/ChiakiClientsLive/Stream/StreamTuning.swift
+@@ -35,6 +35,7 @@ enum StreamTuning {
+                     route: route,
+                     displaySupportsHDR: await DisplayDynamicRange.supportsHDR
+                 ) == .hevcHDR,
++                isPS5Console: ps5,
+                 videoFit: value.videoFit,
+                 adjustments: value.adjustments,
+                 reduceBanding: value.reduceBanding,
+diff --git a/Sources/ChiakiFeatures/Mobile/Settings/MobilePictureSettingsPage.swift b/Sources/ChiakiFeatures/Mobile/Settings/MobilePictureSettingsPage.swift
+index e9697c7898036b28570c17e7fe596cea4834ae34..2bae59940a04012f1e628e4f552f2ad10796158c 100644
+--- a/Sources/ChiakiFeatures/Mobile/Settings/MobilePictureSettingsPage.swift
++++ b/Sources/ChiakiFeatures/Mobile/Settings/MobilePictureSettingsPage.swift
+@@ -104,6 +104,7 @@ private struct MobileConsolePictureForm: View {
+                     route: routeChoice.route,
+                     displaySupportsHDR: DisplayDynamicRange.supportsHDR
+                 ) == .hevcHDR,
++                isPS5Console: true,
+                 fullScreen: $store.draft.fullScreenStreams
+             )
+             .disabled(!store.isEditable)
+@@ -469,9 +470,17 @@ private struct MobilePictureDisplayGroup: View {
+     /// Whether the stream is HDR, which shows that frame generation does not apply.
+     var hdr = false
+ 
++    /// Whether these settings configure PS5 Remote Play.
++    var isPS5Console = false
++
+     /// The full screen streaming switch's binding, or `nil` to hide the switch.
+     var fullScreen: Binding<Bool>?
+ 
++    private var choices: PicturePresentationChoices {
++        PicturePresentationChoices(saved: $presentation, fps: fps, height: height, hdr: hdr,
++                                   isPS5Console: isPS5Console)
++    }
++
+     var body: some View {
+         MobileSettingsGroup(.mobilePictureDisplay, footer: footer) {
+             MobilePickerRow(
+@@ -493,14 +502,10 @@ private struct MobilePictureDisplayGroup: View {
+             .disabled(output == .disabled)
+             MobilePickerRow(
+                 .mobilePicturePresentationFrameRate,
+-                selection: $presentation,
+-                choices: [720, 1080].contains(height) || presentation == .generated120
+-                    ? [PresentationFrameRate.source, .generated120]
+-                    : [.source]
++                selection: choices.selection,
++                choices: choices.modes
+             ) { rate in
+-                rate == .source
+-                    ? .mobilePicturePresentationNative(fps: fps)
+-                    : .mobilePicturePresentationGenerated(fps: fps * 2)
++                PicturePresentationChoices.title(rate, fps: fps)
+             }
+             if let fullScreen {
+                 MobileToggleRow(
+@@ -517,7 +522,10 @@ private struct MobilePictureDisplayGroup: View {
+         if hdr {
+             return .mobilePictureHdrFrameGenerationFooter
+         }
+-        if presentation != .source {
++        if choices.selection.wrappedValue == .smooth30To60 {
++            return .settingsPicturePresentationSmoothFooter
++        }
++        if choices.selection.wrappedValue == .generated120 {
+             return .mobilePictureFrameGenerationFooter(rate: fps * 2)
+         }
+         return nil
+diff --git a/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift b/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift
+index 92650333b72244cb9b754e1b1c0367de7a918144..3279adbf209c93d0cc2eb000e8ee748e6543f80a 100644
+--- a/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift
++++ b/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift
+@@ -794,6 +794,11 @@ extension StreamDiagnosticsReport {
+             ), at: 3)
+             rows.append(Row(.playbackDiagnosticsRowGeneratedDrops, counter(stats.generatedDrops)))
+         }
++        if let locked = stats.repeatedFrameCadenceLocked {
++            rows.append(Row(.playbackDiagnosticsRowRepeatedCadence, locked
++                ? .playbackDiagnosticsCadenceLocked(skipped: stats.repeatedFramesSkipped)
++                : .playbackDiagnosticsCadenceSearching))
++        }
+         if stats.gpuError != 0 {
+             rows.append(Row(.playbackDiagnosticsRowGpuError, .verbatim(String(stats.gpuError)), .bad))
+         }
+diff --git a/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Controls.swift b/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Controls.swift
+index 965314c04384022c16afce13e0b42e7ab1637627..0fc9d54fdac10b9efb63d3c936d71856b9c5db42 100644
+--- a/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Controls.swift
++++ b/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Controls.swift
+@@ -1,4 +1,5 @@
+ import ChiakiModels
++import MenuFocus
+ import SwiftUI
+ 
+ extension StreamMenuOverlay {
+@@ -17,9 +18,14 @@ extension StreamMenuOverlay {
+             guard frameGenerationEligible else {
+                 return true
+             }
+-            configuration.presentationFrameRate = configuration.presentationFrameRate == .generated120
+-                ? .source
+-                : .generated120
++            let effective = configuration.effectivePresentationMode(
++                maximumDisplayFPS: PlaybackWindowControl.displayMaximumFramesPerSecond
++            )
++            configuration.presentationFrameRate = effective == .generated120 ? .source : .generated120
++        case .pictureSmooth30To60:
++            guard presentationModes.contains(.smooth30To60) else { return true }
++            configuration.presentationFrameRate = configuration.presentationFrameRate == .smooth30To60
++                ? .source : .smooth30To60
+         case .soundAudio3D:
+             guard store.audio3DDisabledReason == nil else {
+                 return true
+diff --git a/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Navigation.swift b/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Navigation.swift
+index 72a83583e82d4a7c8cc05fd084eb6a8fc2e8b62f..b76b4c59bc45a05d5986384f26e3e41bca2cc317 100644
+--- a/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Navigation.swift
++++ b/Sources/ChiakiFeatures/Playback/StreamMenuOverlay+Navigation.swift
+@@ -98,6 +98,9 @@ extension StreamMenuOverlay {
+         if frameGenerationEligible {
+             controls.append(.pictureGenerated)
+         }
++        if presentationModes.contains(.smooth30To60) {
++            controls.append(.pictureSmooth30To60)
++        }
+         controls.append(.pictureOutput)
+         if store.draft.upscaledOutput != .disabled {
+             controls.append(.pictureUpscaler)
+diff --git a/Sources/ChiakiFeatures/Playback/StreamMenuOverlay.swift b/Sources/ChiakiFeatures/Playback/StreamMenuOverlay.swift
+index 6fb8f2d1a20fb29e1373a44556a613fa85ee35e4..b0f275d1ac210dec4516e11edfdfff0e468f2f1a 100644
+--- a/Sources/ChiakiFeatures/Playback/StreamMenuOverlay.swift
++++ b/Sources/ChiakiFeatures/Playback/StreamMenuOverlay.swift
+@@ -436,6 +436,7 @@ extension StreamMenuOverlay {
+                     }
+                 ),
+                 frameGenerationEligible: frameGenerationEligible,
++                smooth30To60Eligible: presentationModes.contains(.smooth30To60),
+                 audio3DDisabledReason: store.audio3DDisabledReason,
+                 stopTitle: stopTitle,
+                 stop: stopAfterSaving,
+@@ -613,13 +614,14 @@ extension StreamMenuOverlay {
+         }
+     }
+ 
+-    /// Whether generated 120 fps presentation can be offered, which needs the feature available and a display
+-    /// that refreshes at least twice as fast as the stream's source frame rate.
+-    var frameGenerationEligible: Bool {
+-        store.draft.frameGenerationAvailable
+-            && PlaybackWindowControl.displayMaximumFramesPerSecond >= store.draft.sourceFPS * 2
++    var presentationModes: [PresentationFrameRate] {
++        store.draft.availablePresentationModes(
++            maximumDisplayFPS: PlaybackWindowControl.displayMaximumFramesPerSecond
++        )
+     }
+ 
++    var frameGenerationEligible: Bool { presentationModes.contains(.generated120) }
++
+     private func diagnosticsBinding<Value>(
+         _ key: KeyPath<StreamDiagnosticsAppearance, Value>,
+         _ action: @escaping (Value) -> StreamDiagnosticsReducer.Action
+diff --git a/Sources/ChiakiFeatures/Playback/StreamMenuPanels.swift b/Sources/ChiakiFeatures/Playback/StreamMenuPanels.swift
+index 7872e62173902d6f672f544613a449a3dccc7e64..b78eccc19d8296f6402e518115f6806bdb80f14a 100644
+--- a/Sources/ChiakiFeatures/Playback/StreamMenuPanels.swift
++++ b/Sources/ChiakiFeatures/Playback/StreamMenuPanels.swift
+@@ -94,6 +94,8 @@ enum StreamMenuControl: Hashable {
+     case streamRelaunch
+     /// The toggle that doubles the frame rate with frame generation.
+     case pictureGenerated
++    /// The toggle that interpolates repeated frames in a PS5 stream.
++    case pictureSmooth30To60
+     /// The picker for the upscaled output resolution.
+     case pictureOutput
+     /// The picker that chooses the upscaling algorithm.
+@@ -240,6 +242,7 @@ struct StreamMenuPanelContent: View {
+     @Binding var troubleshootTopic: StreamTroubleshootTopic
+     /// Whether frame generation can be turned on; when false the toggle is disabled with a note saying why.
+     let frameGenerationEligible: Bool
++    var smooth30To60Eligible = false
+     /// Why 3D audio is unavailable for this stream, or `nil` when it can be turned on.
+     var audio3DDisabledReason: LocalizedStringResource?
+     /// The title of the button that ends the stream.
+@@ -338,7 +341,7 @@ struct StreamMenuPanelContent: View {
+             focused(
+                 Toggle(
+                     .playbackMenuPictureGenerateFrames(fps: configuration.sourceFPS * 2),
+-                    isOn: generated120
++                    isOn: presentationMode(.generated120)
+                 ),
+                 target: .pictureGenerated,
+                 highlight: false
+@@ -349,6 +352,13 @@ struct StreamMenuPanelContent: View {
+                     .font(.caption)
+                     .foregroundStyle(.secondary)
+             }
++            if smooth30To60Eligible {
++                focused(
++                    Toggle(.settingsPicturePresentationSmooth, isOn: presentationMode(.smooth30To60)),
++                    target: .pictureSmooth30To60,
++                    highlight: false
++                )
++            }
+             StreamMenuDropdown(
+                 title: .playbackMenuPictureUpscaledOutput,
+                 options: UpscaledOutput.available(for: configuration.nativeHeight),
+@@ -521,21 +531,16 @@ struct StreamMenuPanelContent: View {
+ }
+ 
+ extension StreamMenuPanelContent {
+-    private var generated120: Binding<Bool> {
+-        Binding(
+-            get: {
+-                configuration.presentationFrameRate == .generated120
+-            },
+-            set: { enabled in
+-                var value = configuration
+-                if enabled {
+-                    value.presentationFrameRate = .generated120
+-                } else {
+-                    value.presentationFrameRate = .source
+-                }
+-                configuration = value
+-            }
+-        )
++    private func presentationMode(_ mode: PresentationFrameRate) -> Binding<Bool> {
++        Binding(get: {
++            configuration.effectivePresentationMode(
++                maximumDisplayFPS: PlaybackWindowControl.displayMaximumFramesPerSecond
++            ) == mode
++        }, set: { enabled in
++            var value = configuration
++            value.presentationFrameRate = enabled ? mode : .source
++            configuration = value
++        })
+     }
+ 
+     private func binding<T>(_ key: WritableKeyPath<StreamTuningConfiguration, T>) -> Binding<T> {
+diff --git a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+index 9269bb98e1d43df4579d20335760641b7e5eea67..df8c41fc0b05b84d9f61e41192fe72b6aecc854e 100644
+--- a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
++++ b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+@@ -20307,6 +20307,40 @@
+         }
+       }
+     },
++    "playback.diagnostics.cadenceLocked" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Detected · %(skipped)lld repeats skipped"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "已识别，已跳过 %(skipped)lld 个重复帧"
++          }
++        }
++      }
++    },
++    "playback.diagnostics.cadenceSearching" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Looking for repeated frames"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "正在检测重复帧"
++          }
++        }
++      }
++    },
+     "playback.diagnostics.channels" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -22229,6 +22263,23 @@
+         }
+       }
+     },
++    "playback.diagnostics.rowRepeatedCadence" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "30 fps game cadence"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "30 fps 游戏帧节奏"
++          }
++        }
++      }
++    },
+     "playback.diagnostics.rowReplaced" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -38207,6 +38258,40 @@
+         }
+       }
+     },
++    "settings.picture.presentationSmooth" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Smooth 30 fps games to 60 fps"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "将 30 fps 游戏平滑至 60 fps"
++          }
++        }
++      }
++    },
++    "settings.picture.presentationSmoothFooter" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Uses repeated frames in a 60 fps PS5 stream to smooth 30 fps gameplay. Native 60 fps gameplay plays at its original rate."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "检测 PS5 的 60 fps 串流中的重复帧，为 30 fps 游戏插帧。原生 60 fps 游戏按原帧率播放。"
++          }
++        }
++      }
++    },
+     "settings.picture.quality" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsGroups.swift b/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsGroups.swift
+index 495127eb59b547dc067216c966427677e4cd2f98..6731f3c05c2aefcc6ca6baeea92fc3b08ff8f3ea 100644
+--- a/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsGroups.swift
++++ b/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsGroups.swift
+@@ -248,6 +248,33 @@ public struct PictureCodecGroup: View {
+     }
+ }
+ 
++/// The available presentation choices and the effective selection for the current route and display.
++@MainActor
++struct PicturePresentationChoices {
++    let modes: [PresentationFrameRate]
++    let selection: Binding<PresentationFrameRate>
++
++    init(saved: Binding<PresentationFrameRate>, fps: Int, height: Int, hdr: Bool, isPS5Console: Bool) {
++        let maximumFPS = PlaybackWindowControl.displayMaximumFramesPerSecond
++        modes = PresentationFrameRate.available(
++            sourceFPS: fps, height: height, isHDR: hdr, maximumDisplayFPS: maximumFPS,
++            isPS5Console: isPS5Console
++        )
++        selection = Binding(get: {
++            saved.wrappedValue.effective(sourceFPS: fps, height: height, isHDR: hdr,
++                                         maximumDisplayFPS: maximumFPS, isPS5Console: isPS5Console)
++        }, set: { saved.wrappedValue = $0 })
++    }
++
++    static func title(_ mode: PresentationFrameRate, fps: Int) -> LocalizedStringResource {
++        switch mode {
++        case .source: .settingsPicturePresentationNative(fps: fps)
++        case .generated120: .settingsPicturePresentationGenerated(fps: fps * 2)
++        case .smooth30To60: .settingsPicturePresentationSmooth
++        }
++    }
++}
++
+ /// A settings card for upscaled output, upscaling method, presentation frame rate and, when offered, full
+ /// screen streaming.
+ public struct PictureDisplayGroup: View {
+@@ -263,6 +290,8 @@ public struct PictureDisplayGroup: View {
+     @Binding public var presentation: PresentationFrameRate
+     /// Whether the stream is HDR, which shows that frame generation does not apply.
+     public var hdr: Bool
++    /// Whether these settings configure PS5 Remote Play.
++    public var isPS5Console: Bool
+     /// The full screen streaming toggle's binding, or `nil` to hide the toggle.
+     public var fullScreen: Binding<Bool>?
+ 
+@@ -283,6 +312,7 @@ public struct PictureDisplayGroup: View {
+         upscaler: Binding<VideoUpscaler>,
+         presentation: Binding<PresentationFrameRate>,
+         hdr: Bool = false,
++        isPS5Console: Bool = false,
+         fullScreen: Binding<Bool>? = nil
+     ) {
+         self.height = height
+@@ -291,10 +321,13 @@ public struct PictureDisplayGroup: View {
+         _upscaler = upscaler
+         _presentation = presentation
+         self.hdr = hdr
++        self.isPS5Console = isPS5Console
+         self.fullScreen = fullScreen
+     }
+ 
+     public var body: some View {
++        let choices = PicturePresentationChoices(saved: $presentation, fps: fps, height: height,
++                                                hdr: hdr, isPS5Console: isPS5Console)
+         SettingsCard(.settingsPictureDisplay) {
+             SettingsRow(.settingsPictureUpscaledOutput) {
+                 Picker(.settingsPictureUpscaledOutput, selection: $output) {
+@@ -312,17 +345,19 @@ public struct PictureDisplayGroup: View {
+             }
+             Divider()
+             SettingsRow(.settingsPicturePresentationFrameRate) {
+-                Picker(.settingsPicturePresentationFrameRate, selection: $presentation) {
+-                    Text(.settingsPicturePresentationNative(fps: fps)).tag(PresentationFrameRate.source)
+-                    Text(.settingsPicturePresentationGenerated(fps: fps * 2))
+-                        .tag(PresentationFrameRate.generated120)
+-                        .disabled(![720, 1080].contains(height))
++                Picker(.settingsPicturePresentationFrameRate, selection: choices.selection) {
++                    ForEach(choices.modes, id: \.self) { mode in
++                        Text(PicturePresentationChoices.title(mode, fps: fps)).tag(mode)
++                    }
+                 }
+             }
+             if hdr {
+                 Text(.settingsPicturePresentationHdrFooter)
+                     .font(.caption).foregroundStyle(.secondary)
+-            } else if presentation != .source {
++            } else if choices.selection.wrappedValue == .smooth30To60 {
++                Text(.settingsPicturePresentationSmoothFooter)
++                    .font(.caption).foregroundStyle(.secondary)
++            } else if choices.selection.wrappedValue == .generated120 {
+                 Text(.settingsPictureFrameGenerationFooter(refreshRate: fps * 2))
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+diff --git a/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsView.swift b/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsView.swift
+index 940dd30fd33c79c3e5a993d806e1f7d198c706fb..7658cac66f32f260a2baa3cf718c6f1561a12d78 100644
+--- a/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsView.swift
++++ b/Sources/ChiakiFeatures/Settings/Picture/PictureSettingsView.swift
+@@ -84,6 +84,7 @@ struct PictureSettingsView: View {
+                     route: routeChoice.route,
+                     displaySupportsHDR: DisplayDynamicRange.supportsHDR
+                 ) == .hevcHDR,
++                isPS5Console: true,
+                 fullScreen: $store.draft.fullScreenStreams
+             )
+             PictureColourGroup(
+diff --git a/Sources/ChiakiModels/Settings/Picture/PresentationFrameRate.swift b/Sources/ChiakiModels/Settings/Picture/PresentationFrameRate.swift
+index c5d346674268b59fd7eb3e7a790c85e04f3bfbce..9c6a65a2e7ea0496f061a0f3c011cd2a0c473ccb 100644
+--- a/Sources/ChiakiModels/Settings/Picture/PresentationFrameRate.swift
++++ b/Sources/ChiakiModels/Settings/Picture/PresentationFrameRate.swift
+@@ -1,8 +1,40 @@
+-/// The frame rate video is presented at.
++/// How the client presents decoded video frames.
+ public enum PresentationFrameRate: String, Codable, CaseIterable, Sendable {
+-    /// The stream's own frame rate.
++    /// Present the original frames as received.
+     case source
+ 
+-    /// 120 frames per second, with generated frames between the stream's.
++    /// Generate one intermediate frame per source frame.
+     case generated120
++
++    /// Detect doubled frames in a 60 fps PS5 stream and smooth 30 fps gameplay to 60 fps.
++    case smooth30To60
++
++    public static func available(
++        sourceFPS: Int, height: Int, isHDR: Bool, maximumDisplayFPS: Int, isPS5Console: Bool
++    ) -> [Self] {
++        guard !isHDR, [720, 1080].contains(height), [30, 60].contains(sourceFPS) else {
++            return [.source]
++        }
++        var modes: [Self] = [.source]
++        if maximumDisplayFPS >= sourceFPS * 2 {
++            modes.append(.generated120)
++        }
++        if isPS5Console, sourceFPS == 60, maximumDisplayFPS >= 60 {
++            modes.append(.smooth30To60)
++        }
++        return modes
++    }
++
++    /// Resolve a saved preference for this stream and display. A 30 fps PS5 transport can interpolate
++    /// each input frame directly, without detecting repeats in a 60 fps transport.
++    public func effective(
++        sourceFPS: Int, height: Int, isHDR: Bool, maximumDisplayFPS: Int, isPS5Console: Bool
++    ) -> Self {
++        let modes = Self.available(sourceFPS: sourceFPS, height: height, isHDR: isHDR,
++                                   maximumDisplayFPS: maximumDisplayFPS, isPS5Console: isPS5Console)
++        if self == .smooth30To60, isPS5Console, sourceFPS == 30, modes.contains(.generated120) {
++            return .generated120
++        }
++        return modes.contains(self) ? self : .source
++    }
+ }
+diff --git a/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift b/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift
+index 0bf113d6b31dded7bbe7d195e68d1ce753e355aa..323aa277cbf26f825aadfe2be6107c0208f9346c 100644
+--- a/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift
++++ b/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift
+@@ -166,6 +166,10 @@ public struct RenderStatistics: Equatable, Sendable {
+     public var streamSeconds = 0.0
+     /// Frames generated by frame generation, or `nil` while it is not running.
+     public var frameGenerationGenerated: Int?
++    /// Whether the detector has found repeated 30 fps frames. Nil when this mode is off.
++    public var repeatedFrameCadenceLocked: Bool?
++    /// Repeated input frames suppressed while smoothing a 30 fps game.
++    public var repeatedFramesSkipped = 0
+     /// Frames submitted to the renderer.
+     public var submitted = 0
+     /// Frames the renderer completed.
+diff --git a/Sources/ChiakiModels/Stream/Tuning/StreamTuningConfiguration.swift b/Sources/ChiakiModels/Stream/Tuning/StreamTuningConfiguration.swift
+index 41b75ce53feb1289f409c648b8286ad0bc9f2c43..a3a5bcaebb582c95088d5750736cd2a38ed8bab8 100644
+--- a/Sources/ChiakiModels/Stream/Tuning/StreamTuningConfiguration.swift
++++ b/Sources/ChiakiModels/Stream/Tuning/StreamTuningConfiguration.swift
+@@ -21,6 +21,9 @@ public struct StreamTuningConfiguration: Equatable, Sendable {
+     /// Whether the stream asked for HDR, which rules out generated frames.
+     public var hdrRequested: Bool
+ 
++    /// Whether the stream originates from a PS5 console over Remote Play.
++    public var isPS5Console: Bool
++
+     /// How the picture fits the window.
+     public var videoFit: VideoFit
+ 
+@@ -57,6 +60,21 @@ public struct StreamTuningConfiguration: Equatable, Sendable {
+         !launchOptions.isEmpty && launch != running
+     }
+ 
++    /// Presentation modes that can run with this negotiated configuration and display.
++    public func availablePresentationModes(maximumDisplayFPS: Int) -> [PresentationFrameRate] {
++        guard frameGenerationAvailable else { return [.source] }
++        return PresentationFrameRate.available(sourceFPS: sourceFPS, height: nativeHeight,
++                                               isHDR: hdrRequested, maximumDisplayFPS: maximumDisplayFPS,
++                                               isPS5Console: isPS5Console)
++    }
++
++    public func effectivePresentationMode(maximumDisplayFPS: Int) -> PresentationFrameRate {
++        guard frameGenerationAvailable else { return .source }
++        return presentationFrameRate.effective(sourceFPS: sourceFPS, height: nativeHeight,
++                                              isHDR: hdrRequested, maximumDisplayFPS: maximumDisplayFPS,
++                                              isPS5Console: isPS5Console)
++    }
++
+     /// Creates a configuration; generated frames are never available with HDR.
+     ///
+     /// - Parameters:
+@@ -67,6 +85,7 @@ public struct StreamTuningConfiguration: Equatable, Sendable {
+     ///   - sourceFPS: The stream's frame rate.
+     ///   - frameGenerationAvailable: Whether generated frames can be offered.
+     ///   - hdrRequested: Whether the stream asked for HDR.
++    ///   - isPS5Console: Whether this is a PS5 Remote Play session.
+     ///   - videoFit: How the picture fits.
+     ///   - adjustments: The picture adjustments.
+     ///   - reduceBanding: Whether banding is smoothed.
+@@ -84,6 +103,7 @@ public struct StreamTuningConfiguration: Equatable, Sendable {
+         sourceFPS: Int = 60,
+         frameGenerationAvailable: Bool = false,
+         hdrRequested: Bool = false,
++        isPS5Console: Bool = false,
+         videoFit: VideoFit = .init(),
+         adjustments: PictureAdjustments = .init(),
+         reduceBanding: Bool = true,
+@@ -101,6 +121,7 @@ public struct StreamTuningConfiguration: Equatable, Sendable {
+         self.sourceFPS = sourceFPS
+         self.frameGenerationAvailable = frameGenerationAvailable && !hdrRequested
+         self.hdrRequested = hdrRequested
++        self.isPS5Console = isPS5Console
+         self.videoFit = videoFit
+         self.adjustments = adjustments
+         self.reduceBanding = reduceBanding
+diff --git a/Sources/ChiakiNG/Playback/Live/CloudStreamLauncher.swift b/Sources/ChiakiNG/Playback/Live/CloudStreamLauncher.swift
+index 09db12820cd65f2faa18fe6afb3518e710fc3914..90a7cf7b0eff0ce94ec8e33b9d3584bebc290c98 100644
+--- a/Sources/ChiakiNG/Playback/Live/CloudStreamLauncher.swift
++++ b/Sources/ChiakiNG/Playback/Live/CloudStreamLauncher.swift
+@@ -128,7 +128,7 @@ final class CloudStreamLauncher {
+             output: picture.output(for: service),
+             upscaler: picture.upscaler,
+             nativeHeight: picture.height(for: service),
+-            generated120: picture.usesGenerated120(for: service)
++            presentation: picture.presentationFrameRate
+         )
+         player.native.cloudStableQuality = request.title.service == .psCloud && picture
+             .psCloudQuality == .stable
+diff --git a/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift b/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift
+index 3477f8094f84a82db535d2fd8b03789a7b2bcbd9..bf256c1f8ad977fba421dcb6922cf32515024638 100644
+--- a/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift
++++ b/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift
+@@ -120,7 +120,12 @@ final class NativeStreamPlayer: StreamPlayer {
+         var statistics = StreamStatisticsReader.statistics(of: native.streamStatistics())
+         read(native.surfaceStatistics(), into: &statistics)
+         read(native.requestedStream(), into: &statistics)
+-        statistics.frameGenerationGenerated = native.generatedFrames?.intValue
++        let interpolation = native.frameGenerationStatistics
++        statistics.frameGenerationGenerated = interpolation["generated"]?.intValue
++        if native.frameGenerationMode == .smooth30To60 {
++            statistics.repeatedFrameCadenceLocked = interpolation["cadenceLocked"]?.boolValue
++            statistics.repeatedFramesSkipped = interpolation["repeatedFramesSkipped"]?.intValue ?? 0
++        }
+         return statistics
+     }
+ 
+@@ -402,7 +407,9 @@ extension NativeStreamPlayer {
+             upscaler: tuning.upscaler,
+             nativeHeight: tuning.nativeHeight,
+             sourceFPS: tuning.sourceFPS,
+-            generated120: tuning.presentationFrameRate == .generated120 && tuning.frameGenerationAvailable
++            presentation: tuning.frameGenerationAvailable ? tuning.presentationFrameRate : .source,
++            isHDR: tuning.hdrRequested,
++            isPS5Console: tuning.isPS5Console
+         )
+     }
+ 
+@@ -427,7 +434,9 @@ extension NativeStreamPlayer {
+             upscaler: picture.upscaler,
+             nativeHeight: profile.height,
+             sourceFPS: profile.fps,
+-            generated120: picture.presentationFrameRate == .generated120 && codec != .hevcHDR
++            presentation: picture.presentationFrameRate,
++            isHDR: codec == .hevcHDR,
++            isPS5Console: ps5
+         )
+         @Dependency(\.logger) var logger
+         await logger.log(.videoConfigured(
+@@ -447,19 +456,33 @@ extension NativeStreamPlayer {
+     ///   - upscaler: The upscaler.
+     ///   - nativeHeight: The stream's picture height.
+     ///   - sourceFPS: The stream's frame rate.
+-    ///   - generated120: Whether in-between frames are generated.
++    ///   - presentation: The requested frame presentation mode.
++    ///   - isHDR: Whether the stream uses HDR.
++    ///   - isPS5Console: Whether the source is a PS5 Remote Play session.
+     func configure(
+         output: UpscaledOutput,
+         upscaler: VideoUpscaler,
+         nativeHeight: Int,
+         sourceFPS: Int = 60,
+-        generated120: Bool
++        presentation: PresentationFrameRate,
++        isHDR: Bool = false,
++        isPS5Console: Bool = false
+     ) {
+         let effectiveOutput = output.compatible(with: nativeHeight)
+         native.targetOutputHeight = effectiveOutput.height(source: nativeHeight)
+         native.sourceFrameRate = sourceFPS
+-        native.frameGenerationEnabled = generated120
+-            && PlaybackWindowControl.displayMaximumFramesPerSecond >= sourceFPS * 2
++        let mode = presentation.effective(
++            sourceFPS: sourceFPS,
++            height: nativeHeight,
++            isHDR: isHDR,
++            maximumDisplayFPS: PlaybackWindowControl.displayMaximumFramesPerSecond,
++            isPS5Console: isPS5Console
++        )
++        switch mode {
++        case .source: native.frameGenerationMode = .source
++        case .generated120: native.frameGenerationMode = .doubleRate
++        case .smooth30To60: native.frameGenerationMode = .smooth30To60
++        }
+         guard effectiveOutput != .disabled else {
+             native.videoUpscaler = .disabled
+             return
+diff --git a/Sources/Video/FrameInterpolationClient.h b/Sources/Video/FrameInterpolationClient.h
+index 1b7f88c29a8ed4a88d33c9a6cab32acb08b53e0c..7801d9187fed89174b7cbc854a9b8b7ebaa07356 100644
+--- a/Sources/Video/FrameInterpolationClient.h
++++ b/Sources/Video/FrameInterpolationClient.h
+@@ -9,8 +9,17 @@ typedef void (^CNInterpolatedFrameHandler)(CVPixelBufferRef frame, BOOL generate
+ @property(nonatomic, readonly) BOOL supported;
+ @property(nonatomic, readonly) NSDictionary<NSString *, NSNumber *> *statistics;
+ - (void)setSourceFrameRate:(NSInteger)frameRate;
++// On a 60 fps stream, generate midpoints only after observing repeated pairs.
++- (void)setDetectsRepeatedFrames:(BOOL)enabled;
++// Discard picture history after a playback interruption.
++- (void)resetFrameHistory;
+ - (void)setEnabled:(BOOL)enabled;
+ - (void)offer:(CVPixelBufferRef)frame handler:(CNInterpolatedFrameHandler)handler;
++// A discontinuity in the wrapping transport index invalidates prior picture history.
++// In repeated-frame mode a confirmed duplicate is consumed without invoking the handler.
++- (void)offer:(CVPixelBufferRef)frame
++    sequenceNumber:(uint16_t)sequenceNumber
++           handler:(CNInterpolatedFrameHandler)handler;
+ - (void)stop;
+ @end
+ 
+diff --git a/Sources/Video/FrameInterpolationClient.m b/Sources/Video/FrameInterpolationClient.m
+index 9fe0cf5b2b4b78fcd4026715fd3cc24e34d6c4dd..02826048873c74cc180e7b41075ce9a8dcc60376 100644
+--- a/Sources/Video/FrameInterpolationClient.m
++++ b/Sources/Video/FrameInterpolationClient.m
+@@ -17,6 +17,18 @@ - (BOOL)supported {
+ - (void)setSourceFrameRate:(NSInteger)frameRate {
+ }
+ 
++- (void)setDetectsRepeatedFrames:(BOOL)enabled {
++}
++
++- (void)resetFrameHistory {
++}
++
++- (void)offer:(CVPixelBufferRef)frame
++    sequenceNumber:(uint16_t)sequenceNumber
++           handler:(CNInterpolatedFrameHandler)handler {
++  [self offer:frame handler:handler];
++}
++
+ - (void)setEnabled:(BOOL)enabled {
+   atomic_store_explicit(&_enabled, enabled, memory_order_relaxed);
+ }
+@@ -34,6 +46,8 @@ - (void)offer:(CVPixelBufferRef)frame handler:(CNInterpolatedFrameHandler)handle
+     @"supported" : @NO,
+     @"enabled" : @(atomic_load_explicit(&_enabled, memory_order_relaxed)),
+     @"generated" : @0,
++    @"cadenceLocked" : @NO,
++    @"repeatedFramesSkipped" : @0,
+     @"bypassed" : @(atomic_load_explicit(&_bypassed, memory_order_relaxed)),
+     @"failures" : @0
+   };
+@@ -52,12 +66,118 @@ - (void)stop {
+ #import <VideoToolbox/VTFrameProcessor.h>
+ #import <VideoToolbox/VTFrameProcessor_LowLatencyFrameInterpolation.h>
+ #include <pthread.h>
++#include <time.h>
++
++static BOOL frameHasHDRTransfer(CVPixelBufferRef frame) {
++  CFTypeRef transfer = CVBufferCopyAttachment(frame, kCVImageBufferTransferFunctionKey, NULL);
++  if (!transfer) {
++    return NO;
++  }
++  BOOL hdr = CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) ||
++             CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG);
++  CFRelease(transfer);
++  return hdr;
++}
++
++// Sample the same staggered grid on each decoded frame. Looking at chroma as well as
++// luma avoids treating colour-only motion as a repeated frame.
++enum { CNSampleColumns = 128, CNSampleRows = 72, CNSampleCount = CNSampleColumns * CNSampleRows };
++typedef struct {
++  uint8_t y, cb, cr;
++} CNSample;
++typedef NS_ENUM(NSUInteger, CNFrameDifference) {
++  CNFrameUncertain,
++  CNFrameRepeat,
++  CNFrameChanged,
++};
++
++static CNFrameDifference sampleDifference(CVPixelBufferRef frame, CNSample *prior, BOOL *hasPrior,
++                                          unsigned *priorEnergy) {
++  if (CVPixelBufferGetPlaneCount(frame) != 2 ||
++      CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
++    *hasPrior = NO;
++    return CNFrameUncertain;
++  }
++  const uint8_t *yPlane = CVPixelBufferGetBaseAddressOfPlane(frame, 0);
++  const uint8_t *uvPlane = CVPixelBufferGetBaseAddressOfPlane(frame, 1);
++  if (!yPlane || !uvPlane) {
++    CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
++    *hasPrior = NO;
++    return CNFrameUncertain;
++  }
++  const size_t width = CVPixelBufferGetWidth(frame), height = CVPixelBufferGetHeight(frame);
++  const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
++  const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(frame, 1);
++  const OSType format = CVPixelBufferGetPixelFormatType(frame);
++  const BOOL ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
++                   format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
++  unsigned sum = 0, energy = 0, moderate = 0, strong = 0, large = 0;
++  unsigned peakTileEdges = 0;
++  unsigned tileEdges[CNSampleColumns / 8] = {0};
++  for (unsigned row = 0; row < CNSampleRows; ++row) {
++    if (row % 8 == 0) {
++      memset(tileEdges, 0, sizeof(tileEdges));
++    }
++    const size_t y = (2 * row + 1) * height / (2 * CNSampleRows);
++    const uint8_t *luma = yPlane + y * yStride;
++    const uint8_t *chroma = uvPlane + (y / 2) * uvStride;
++    for (unsigned col = 0; col < CNSampleColumns; ++col) {
++      const size_t x = (8 * col + (row * 3 % 8)) * width / (8 * CNSampleColumns);
++      const size_t uv = x & ~(size_t)1;
++      // P010 stores its ten bits in the upper bits of a little-endian 16-bit channel.
++      CNSample sample = ten ? (CNSample){luma[x * 2 + 1], chroma[uv * 2 + 1], chroma[uv * 2 + 3]}
++                            : (CNSample){luma[x], chroma[uv], chroma[uv + 1]};
++      CNSample *slot = prior + row * CNSampleColumns + col;
++      unsigned delta =
++          MAX(abs(sample.y - slot->y), MAX(abs(sample.cb - slot->cb), abs(sample.cr - slot->cr)));
++      *slot = sample;
++      sum += delta;
++      // Residuals from decoding two encodings of the same image can be spread over
++      // many pixels. Compare changes above the lowest three code values; clip large
++      // outliers so one sample cannot dominate the cadence decision.
++      energy += delta > 3 ? MIN(delta - 3, 64u) : 0;
++      if (delta >= 24) {
++        unsigned edges = ++tileEdges[col / 8];
++        peakTileEdges = MAX(peakTileEdges, edges);
++      }
++      moderate += delta >= 6;
++      strong += delta >= 12;
++      large += delta >= 64;
++    }
++  }
++  CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
++  unsigned lastEnergy = *priorEnergy;
++  *priorEnergy = energy;
++  BOOL first = !*hasPrior;
++  *hasPrior = YES;
++  // Strong widespread changes include scene cuts. An uncertain comparison always
++  // returns the original and requires fresh cadence evidence.
++  if (first || large > CNSampleCount / 2) {
++    return CNFrameUncertain;
++  }
++  BOOL nearlyIdentical =
++      moderate <= CNSampleCount / 400 && strong <= CNSampleCount / 2000 && sum <= CNSampleCount * 3;
++  // Codec residuals may exceed the near-identical threshold, especially at block
++  // edges. Accept them only well below the preceding motion and below absolute
++  // contrast/area limits. Localised moving edges veto a repeat even on a still background.
++  BOOL smallResidual = moderate <= CNSampleCount / 12 && strong <= CNSampleCount / 100 &&
++                       sum <= CNSampleCount * 2 && energy * 5 < lastEnergy;
++  if (large == 0 && peakTileEdges <= 2 && (nearlyIdentical || smallResidual)) {
++    return CNFrameRepeat;
++  }
++  if (strong >= CNSampleCount / 1000 || moderate >= CNSampleCount / 150 ||
++      sum >= CNSampleCount * 5) {
++    return CNFrameChanged;
++  }
++  return CNFrameUncertain;
++}
+ 
+ @implementation CNFrameInterpolationClient {
+   dispatch_queue_t _queue;
+   VTFrameProcessor *_processor;
+   VTLowLatencyFrameInterpolationConfiguration *_configuration;
+   CVPixelBufferPoolRef _pool;
++  OSType _processorPixelFormat;
+   CVPixelBufferRef _previous;
+   atomic_bool _enabled;
+   BOOL _stopped;
+@@ -69,6 +189,18 @@ @implementation CNFrameInterpolationClient {
+   uint64_t _generation;
+   int32_t _sourceFrameRate;
+   int64_t _sequence;
++  BOOL _detectsRepeatedFrames;
++  BOOL _hasSample;
++  unsigned _priorEnergy;
++  CNSample _samples[CNSampleCount];
++  CNFrameDifference _lastDifference;
++  NSUInteger _alternatingPairs;
++  atomic_bool _cadenceLocked;
++  _Atomic NSUInteger _repeatedFramesSkipped;
++  BOOL _hasSequenceNumber;
++  uint16_t _lastSequenceNumber;
++  uint64_t _lastProcessedTicket;
++  uint64_t _lastArrival;
+   _Atomic NSUInteger _generated;
+   _Atomic NSUInteger _bypassed;
+   _Atomic NSUInteger _failures;
+@@ -99,6 +231,25 @@ - (BOOL)supported {
+   return YES;
+ }
+ 
++- (void)setDetectsRepeatedFrames:(BOOL)enabled {
++  dispatch_async(_queue, ^{
++    if (self->_detectsRepeatedFrames != enabled) {
++      self->_detectsRepeatedFrames = enabled;
++      [self resetSession];
++    }
++  });
++}
++
++- (void)resetFrameHistory {
++  pthread_mutex_lock(&_deliveryLock);
++  ++_generation;
++  atomic_store_explicit(&_cadenceLocked, false, memory_order_relaxed);
++  dispatch_async(_queue, ^{
++    [self clearFrameHistory];
++  });
++  pthread_mutex_unlock(&_deliveryLock);
++}
++
+ - (void)setSourceFrameRate:(NSInteger)frameRate {
+   dispatch_async(_queue, ^{
+     int32_t bounded = frameRate == 30 ? 30 : 60;
+@@ -163,6 +314,19 @@ - (void)finishOffer {
+ }
+ 
+ - (void)offer:(CVPixelBufferRef)frame handler:(CNInterpolatedFrameHandler)handler {
++  [self offer:frame numbered:NO sequenceNumber:0 handler:handler];
++}
++
++- (void)offer:(CVPixelBufferRef)frame
++    sequenceNumber:(uint16_t)sequenceNumber
++           handler:(CNInterpolatedFrameHandler)handler {
++  [self offer:frame numbered:YES sequenceNumber:sequenceNumber handler:handler];
++}
++
++- (void)offer:(CVPixelBufferRef)frame
++          numbered:(BOOL)numbered
++    sequenceNumber:(uint16_t)sequenceNumber
++           handler:(CNInterpolatedFrameHandler)handler {
+   pthread_mutex_lock(&_deliveryLock);
+   if (_stopRequested) {
+     pthread_mutex_unlock(&_deliveryLock);
+@@ -170,6 +334,7 @@ - (void)offer:(CVPixelBufferRef)frame handler:(CNInterpolatedFrameHandler)handle
+   }
+   uint64_t ticket = ++_generation;
+   if (_busy) {
++    atomic_store_explicit(&_cadenceLocked, false, memory_order_relaxed);
+     _delivering++;
+     pthread_mutex_unlock(&_deliveryLock);
+     atomic_fetch_add_explicit(&_bypassed, 1, memory_order_relaxed);
+@@ -178,72 +343,121 @@ - (void)offer:(CVPixelBufferRef)frame handler:(CNInterpolatedFrameHandler)handle
+     return;
+   }
+   _busy = YES;
+-  pthread_mutex_unlock(&_deliveryLock);
++  uint64_t arrival = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+   CVPixelBufferRetain(frame);
+   dispatch_async(_queue, ^{
+-    if (self->_stopped || !atomic_load_explicit(&self->_enabled, memory_order_relaxed) ||
+-        !self.supported || ![self accepts:frame]) {
+-      atomic_fetch_add_explicit(&self->_bypassed, 1, memory_order_relaxed);
+-      [self deliver:frame generated:NO ticket:ticket handler:handler];
+-      CVPixelBufferRelease(frame);
+-      [self finishOffer];
+-      return;
++    // A busy bypass invalidates the older work even if the caller did not supply stream
++    // sequence numbers. A long video stall also breaks cadence with consecutive numbers.
++    BOOL stalled = self->_detectsRepeatedFrames && self->_sourceFrameRate == 60 &&
++                   self->_lastArrival && arrival - self->_lastArrival > 250 * NSEC_PER_MSEC;
++    if (stalled || self->_lastProcessedTicket + 1 != ticket ||
++        (numbered && self->_hasSequenceNumber &&
++         (uint16_t)(self->_lastSequenceNumber + 1) != sequenceNumber)) {
++      [self clearFrameHistory];
+     }
+-    if (![self prepareFor:frame]) {
+-      atomic_fetch_add_explicit(&self->_failures, 1, memory_order_relaxed);
+-      [self deliver:frame generated:NO ticket:ticket handler:handler];
+-      CVPixelBufferRelease(frame);
+-      [self finishOffer];
+-      return;
++    [self processFrame:frame ticket:ticket handler:handler];
++    self->_lastProcessedTicket = ticket;
++    self->_lastArrival = arrival;
++    self->_hasSequenceNumber = numbered;
++    self->_lastSequenceNumber = sequenceNumber;
++    CVPixelBufferRelease(frame);
++    [self finishOffer];
++  });
++  pthread_mutex_unlock(&_deliveryLock);
++}
++
++- (void)processFrame:(CVPixelBufferRef)frame
++              ticket:(uint64_t)ticket
++             handler:(CNInterpolatedFrameHandler)handler {
++  BOOL detect = _detectsRepeatedFrames && _sourceFrameRate == 60;
++  if (_stopped || !atomic_load_explicit(&_enabled, memory_order_relaxed) || !self.supported ||
++      ![self accepts:frame] || (detect && frameHasHDRTransfer(frame))) {
++    if (_previous) {
++      [self resetSession];
+     }
+-    if (!self->_previous) {
+-      self->_previous = CVPixelBufferRetain(frame);
+-      [self deliver:frame generated:NO ticket:ticket handler:handler];
+-      CVPixelBufferRelease(frame);
+-      [self finishOffer];
++    atomic_fetch_add_explicit(&_bypassed, 1, memory_order_relaxed);
++    [self deliver:frame generated:NO ticket:ticket handler:handler];
++    return;
++  }
++  if (![self prepareFor:frame]) {
++    atomic_fetch_add_explicit(&_failures, 1, memory_order_relaxed);
++    [self deliver:frame generated:NO ticket:ticket handler:handler];
++    return;
++  }
++  if (detect) {
++    CNFrameDifference difference = sampleDifference(frame, _samples, &_hasSample, &_priorEnergy);
++    BOOL locked = atomic_load_explicit(&_cadenceLocked, memory_order_relaxed);
++    if (difference == CNFrameUncertain || difference == _lastDifference) {
++      _alternatingPairs = 0;
++      locked = NO;
++    } else if (difference == CNFrameRepeat && _lastDifference == CNFrameChanged) {
++      if (_alternatingPairs < 4) {
++        ++_alternatingPairs;
++      }
++      locked = _alternatingPairs == 4;
++    }
++    _lastDifference = difference;
++    BOOL skip = locked && difference == CNFrameRepeat;
++    pthread_mutex_lock(&_deliveryLock);
++    BOOL current = !_stopRequested && _generation == ticket;
++    if (current) {
++      atomic_store_explicit(&_cadenceLocked, locked, memory_order_relaxed);
++      if (skip) {
++        atomic_fetch_add_explicit(&_repeatedFramesSkipped, 1, memory_order_relaxed);
++      }
++    }
++    pthread_mutex_unlock(&_deliveryLock);
++    if (!current || skip) {
+       return;
+     }
+-    CVPixelBufferRef generated = NULL;
+-    CVReturn allocation = CVPixelBufferPoolCreatePixelBuffer(NULL, self->_pool, &generated);
+-    if (allocation != kCVReturnSuccess || !generated) {
+-      atomic_fetch_add_explicit(&self->_failures, 1, memory_order_relaxed);
++    if (!locked) {
+       [self replacePrevious:frame];
+       [self deliver:frame generated:NO ticket:ticket handler:handler];
+-      CVPixelBufferRelease(frame);
+-      [self finishOffer];
+       return;
+     }
+-    CVBufferPropagateAttachments(frame, generated);
+-    CMTime previousTime = CMTimeMake(self->_sequence, self->_sourceFrameRate);
+-    CMTime generatedTime = CMTimeMake(self->_sequence * 2 + 1, self->_sourceFrameRate * 2);
+-    CMTime currentTime = CMTimeMake(self->_sequence + 1, self->_sourceFrameRate);
+-    self->_sequence++;
+-    VTFrameProcessorFrame *previous = [[VTFrameProcessorFrame alloc] initWithBuffer:self->_previous
+-                                                              presentationTimeStamp:previousTime];
+-    VTFrameProcessorFrame *current = [[VTFrameProcessorFrame alloc] initWithBuffer:frame
+-                                                             presentationTimeStamp:currentTime];
+-    VTFrameProcessorFrame *destination =
+-        [[VTFrameProcessorFrame alloc] initWithBuffer:generated
+-                                presentationTimeStamp:generatedTime];
+-    VTLowLatencyFrameInterpolationParameters *parameters =
+-        [[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:current
+-                                                                previousFrame:previous
+-                                                           interpolationPhase:@[ @0.5 ]
+-                                                            destinationFrames:@[ destination ]];
+-    NSError *error = nil;
+-    BOOL success = parameters && [self->_processor processWithParameters:parameters error:&error];
++  }
++  if (!_previous) {
+     [self replacePrevious:frame];
+-    if (success) {
+-      atomic_fetch_add_explicit(&self->_generated, 1, memory_order_relaxed);
+-      [self deliver:generated generated:YES ticket:ticket handler:handler];
+-    } else {
+-      atomic_fetch_add_explicit(&self->_failures, 1, memory_order_relaxed);
+-    }
+     [self deliver:frame generated:NO ticket:ticket handler:handler];
+-    CVPixelBufferRelease(generated);
+-    CVPixelBufferRelease(frame);
+-    [self finishOffer];
+-  });
++    return;
++  }
++  CVPixelBufferRef generated = NULL;
++  CVReturn allocation = CVPixelBufferPoolCreatePixelBuffer(NULL, _pool, &generated);
++  if (allocation != kCVReturnSuccess || !generated) {
++    atomic_fetch_add_explicit(&_failures, 1, memory_order_relaxed);
++    [self resetSession];
++    [self deliver:frame generated:NO ticket:ticket handler:handler];
++    return;
++  }
++  CVBufferPropagateAttachments(frame, generated);
++  int32_t rate = detect ? 30 : _sourceFrameRate;
++  CMTime previousTime = CMTimeMake(_sequence, rate);
++  CMTime generatedTime = CMTimeMake(_sequence * 2 + 1, rate * 2);
++  CMTime currentTime = CMTimeMake(_sequence + 1, rate);
++  _sequence++;
++  VTFrameProcessorFrame *previous = [[VTFrameProcessorFrame alloc] initWithBuffer:_previous
++                                                            presentationTimeStamp:previousTime];
++  VTFrameProcessorFrame *current = [[VTFrameProcessorFrame alloc] initWithBuffer:frame
++                                                           presentationTimeStamp:currentTime];
++  VTFrameProcessorFrame *destination = [[VTFrameProcessorFrame alloc] initWithBuffer:generated
++                                                               presentationTimeStamp:generatedTime];
++  VTLowLatencyFrameInterpolationParameters *parameters =
++      [[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:current
++                                                              previousFrame:previous
++                                                         interpolationPhase:@[ @0.5 ]
++                                                          destinationFrames:@[ destination ]];
++  NSError *error = nil;
++  BOOL success = parameters && [_processor processWithParameters:parameters error:&error];
++  [self replacePrevious:frame];
++  if (success) {
++    atomic_fetch_add_explicit(&_generated, 1, memory_order_relaxed);
++    [self deliver:generated generated:YES ticket:ticket handler:handler];
++  } else {
++    atomic_fetch_add_explicit(&_failures, 1, memory_order_relaxed);
++    [self resetSession];
++  }
++  [self deliver:frame generated:NO ticket:ticket handler:handler];
++  CVPixelBufferRelease(generated);
+ }
+ 
+ - (BOOL)accepts:(CVPixelBufferRef)frame {
+@@ -261,14 +475,15 @@ - (BOOL)accepts:(CVPixelBufferRef)frame {
+ }
+ 
+ - (BOOL)prepareFor:(CVPixelBufferRef)frame {
+-  if (_previous &&
+-      (CVPixelBufferGetWidth(_previous) != CVPixelBufferGetWidth(frame) ||
+-       CVPixelBufferGetHeight(_previous) != CVPixelBufferGetHeight(frame) ||
+-       CVPixelBufferGetPixelFormatType(_previous) != CVPixelBufferGetPixelFormatType(frame))) {
+-    [self resetSession];
+-  }
++  // Recovery may discard every retained picture. Validate the warmed processor
++  // against its own format, independently of whether a prior picture still exists.
+   if (_processor && _pool) {
+-    return YES;
++    if ((size_t)_configuration.frameWidth == CVPixelBufferGetWidth(frame) &&
++        (size_t)_configuration.frameHeight == CVPixelBufferGetHeight(frame) &&
++        _processorPixelFormat == CVPixelBufferGetPixelFormatType(frame)) {
++      return YES;
++    }
++    [self resetSession];
+   }
+   _configuration = [[VTLowLatencyFrameInterpolationConfiguration alloc]
+               initWithFrameWidth:CVPixelBufferGetWidth(frame)
+@@ -301,6 +516,7 @@ - (BOOL)prepareFor:(CVPixelBufferRef)frame {
+     _configuration = nil;
+     return NO;
+   }
++  _processorPixelFormat = CVPixelBufferGetPixelFormatType(frame);
+   return YES;
+ }
+ 
+@@ -321,11 +537,22 @@ - (void)resetSession {
+     CFRelease(_pool);
+     _pool = NULL;
+   }
++  _sequence = 0;
++  [self clearFrameHistory];
++}
++
++- (void)clearFrameHistory {
+   if (_previous) {
+     CVPixelBufferRelease(_previous);
+     _previous = NULL;
+   }
+-  _sequence = 0;
++  _hasSample = NO;
++  _priorEnergy = 0;
++  _hasSequenceNumber = NO;
++  _lastArrival = 0;
++  _lastDifference = CNFrameUncertain;
++  _alternatingPairs = 0;
++  atomic_store_explicit(&_cadenceLocked, false, memory_order_relaxed);
+ }
+ 
+ - (NSDictionary<NSString *, NSNumber *> *)statistics {
+@@ -333,6 +560,9 @@ - (void)resetSession {
+     @"supported" : @(self.supported),
+     @"enabled" : @(atomic_load_explicit(&_enabled, memory_order_relaxed)),
+     @"generated" : @(atomic_load_explicit(&_generated, memory_order_relaxed)),
++    @"cadenceLocked" : @(atomic_load_explicit(&_cadenceLocked, memory_order_relaxed)),
++    @"repeatedFramesSkipped" :
++        @(atomic_load_explicit(&_repeatedFramesSkipped, memory_order_relaxed)),
+     @"bypassed" : @(atomic_load_explicit(&_bypassed, memory_order_relaxed)),
+     @"failures" : @(atomic_load_explicit(&_failures, memory_order_relaxed))
+   };
+@@ -346,6 +576,7 @@ - (void)stop {
+   }
+   _stopRequested = YES;
+   ++_generation;
++  atomic_store_explicit(&_cadenceLocked, false, memory_order_relaxed);
+   while (_delivering > 0) {
+     pthread_cond_wait(&_delivered, &_deliveryLock);
+   }
+diff --git a/Sources/Video/LiveVideoPlayer.mm b/Sources/Video/LiveVideoPlayer.mm
+index 5f1c0ac95f3a8f1e4c6799ba58404538825b97d5..8232956dbc21b5864e2046c14221b764b92fbb44 100644
+--- a/Sources/Video/LiveVideoPlayer.mm
++++ b/Sources/Video/LiveVideoPlayer.mm
+@@ -85,7 +85,7 @@ - (void)deliverKakusanEvent:(const chiaki_bridge::KakusanEvent &)event
+                        text:(nullable NSString *)text
+                     session:(NSUInteger)session;
+ - (libchiaking::media::VideoResult)submitEncoded:(const chiaki_bridge::EncodedFrame &)frame;
+-- (void)presentSurface:(CVPixelBufferRef)surface;
++- (void)presentSurface:(CVPixelBufferRef)surface sequenceNumber:(uint16_t)index;
+ - (void)sendHapticPCM:(const uint8_t *)pcm intensity:(uint8_t)intensity;
+ - (void)sendHapticFrames:(const uint8_t *)pcm size:(size_t)size intensity:(uint8_t)intensity;
+ - (void)sendControllerSpeakerPCM:(std::span<const int16_t>)pcm;
+@@ -389,7 +389,7 @@ @implementation CNLiveVideoPlayer {
+   NSInteger _targetOutputHeight;
+   CNFrameInterpolationClient *_frameInterpolation;
+   NSInteger _sourceFrameRate;
+-  BOOL _frameGenerationEnabled;
++  CNFrameGenerationMode _frameGenerationMode;
+   NSInteger _requestedHeight;
+   NSInteger _requestedFPS;
+   NSInteger _requestedBitrate;
+@@ -614,12 +614,13 @@ - (void)publishHapticPathLocked {
+                                                                              status:status
+                                                                             surface:surface]);
+               if (loss) {
+-                [self presentSurface:surface];
++                [self presentSurface:surface sequenceNumber:index];
+               }
+               os_signpost_interval_end(pipeline, signpost, "Present", "status %d presented %d",
+                                        static_cast<int>(status), loss ? 1 : 0);
+             }];
+   if (_encodedDecoder.rebuilds != rebuildsBefore) {
++    [_frameInterpolation resetFrameHistory];
+     if (const auto stream = decoded.lock()) {
+       stream->request_keyframe();
+     }
+@@ -664,18 +665,33 @@ - (NSInteger)targetOutputHeight {
+ - (void)setSourceFrameRate:(NSInteger)frameRate {
+   _sourceFrameRate = frameRate == 30 ? 30 : 60;
+   [_frameInterpolation setSourceFrameRate:_sourceFrameRate];
+-  _surface.presentationFrameRate = _sourceFrameRate * (_frameGenerationEnabled ? 2 : 1);
++  [self updatePresentationFrameRate];
+ }
+ - (NSInteger)sourceFrameRate {
+   return _sourceFrameRate == 30 ? 30 : 60;
+ }
++- (void)updatePresentationFrameRate {
++  _surface.presentationFrameRate = _frameGenerationMode == CNFrameGenerationModeSmooth30To60
++                                      ? 60
++                                      : self.sourceFrameRate * (self.frameGenerationEnabled ? 2 : 1);
++}
++- (void)setFrameGenerationMode:(CNFrameGenerationMode)mode {
++  if (mode == CNFrameGenerationModeSmooth30To60 && !_frameInterpolation.supported) {
++    mode = CNFrameGenerationModeSource;
++  }
++  _frameGenerationMode = mode;
++  [_frameInterpolation setDetectsRepeatedFrames:mode == CNFrameGenerationModeSmooth30To60];
++  [_frameInterpolation setEnabled:self.frameGenerationEnabled];
++  [self updatePresentationFrameRate];
++}
++- (CNFrameGenerationMode)frameGenerationMode {
++  return _frameGenerationMode;
++}
+ - (void)setFrameGenerationEnabled:(BOOL)enabled {
+-  _frameGenerationEnabled = enabled;
+-  _surface.presentationFrameRate = self.sourceFrameRate * (enabled ? 2 : 1);
+-  [_frameInterpolation setEnabled:enabled];
++  self.frameGenerationMode = enabled ? CNFrameGenerationModeDoubleRate : CNFrameGenerationModeSource;
+ }
+ - (BOOL)frameGenerationEnabled {
+-  return _frameGenerationEnabled;
++  return _frameGenerationMode != CNFrameGenerationModeSource;
+ }
+ - (void)setVideoDiagnosticMode:(CNVideoDiagnosticMode)mode {
+   _surface.videoDiagnosticMode = mode;
+@@ -764,6 +780,9 @@ - (BOOL)openSavedData {
+ - (void)setVideoSuspended:(BOOL)videoSuspended {
+   NSAssert(NSThread.isMainThread, @"Video suspension must be set on main");
+   const bool was = _videoSuspended.exchange(videoSuspended);
++  if (was != videoSuspended) {
++    [_frameInterpolation resetFrameHistory];
++  }
+   if (!was || videoSuspended) {
+     return;
+   }
+@@ -945,8 +964,11 @@ - (CNRequestedStream)requestedStream {
+           .console = _routeConsole,
+           .streamSeconds = _startedAt > 0 ? CFAbsoluteTimeGetCurrent() - _startedAt : 0};
+ }
++- (NSDictionary<NSString *, NSNumber *> *)frameGenerationStatistics {
++  return _frameInterpolation.statistics;
++}
+ - (NSNumber *)generatedFrames {
+-  return _frameInterpolation.statistics[@"generated"];
++  return self.frameGenerationStatistics[@"generated"];
+ }
+ - (void)submitLoginPIN:(NSString *)pin completion:(void (^)(BOOL accepted))completion {
+   if (pin.length != 4) {
+@@ -1704,9 +1726,10 @@ - (BOOL)couchRemovePad:(NSInteger)pad {
+   const auto stream = [self runningStream];
+   return stream && stream->remove_couch_player((uint8_t)pad);
+ }
+-- (void)presentSurface:(CVPixelBufferRef)surface {
++- (void)presentSurface:(CVPixelBufferRef)surface sequenceNumber:(uint16_t)index {
+   CNVideoSurface *videoSurface = _surface;
+   [_frameInterpolation offer:surface
++              sequenceNumber:index
+                      handler:^(CVPixelBufferRef output, BOOL generated) {
+                        [videoSurface offer:output generated:generated];
+                      }];
+diff --git a/Sources/Video/include/LiveVideoPlayer.h b/Sources/Video/include/LiveVideoPlayer.h
+index efd697af154976e5469193f1073584d2272b6961..8a77bab8451e84d6b85cdc406f2929fb4b49e0e3 100644
+--- a/Sources/Video/include/LiveVideoPlayer.h
++++ b/Sources/Video/include/LiveVideoPlayer.h
+@@ -147,6 +147,7 @@ typedef struct {
+ @property(nonatomic) NSInteger targetOutputHeight;
+ @property(nonatomic) NSInteger sourceFrameRate;
+ @property(nonatomic) BOOL frameGenerationEnabled;
++@property(nonatomic) CNFrameGenerationMode frameGenerationMode;
+ @property(nonatomic) CNVideoDiagnosticMode videoDiagnosticMode;
+ - (void)setLightMarkerX:(double)x y:(double)y;
+ @property(nonatomic) BOOL lightMarkerShown;
+@@ -191,6 +192,7 @@ typedef struct {
+ - (CNSurfaceStatistics)surfaceStatistics;
+ - (CNRequestedStream)requestedStream;
+ @property(nonatomic, readonly, nullable) NSNumber *generatedFrames;
++@property(nonatomic, readonly) NSDictionary<NSString *, NSNumber *> *frameGenerationStatistics;
+ @property(nonatomic, copy, nullable) void (^setupProgressHandler)
+     (libchiaking::play::ConnectStep step, NSInteger elapsedMilliseconds);
+ - (nullable instancetype)initWithShader:(NSString *)shader fsrcnnWeights:(NSData *)fsrcnnWeights;
+diff --git a/Sources/Video/include/VideoOptions.h b/Sources/Video/include/VideoOptions.h
+index 65cfd44a6e7223e37563867a39b8135957009ded..cf5a80b00904f9c9f801179d0d98c9855aadb268 100644
+--- a/Sources/Video/include/VideoOptions.h
++++ b/Sources/Video/include/VideoOptions.h
+@@ -6,6 +6,12 @@ typedef NS_ENUM(NSInteger, CNVideoUpscaler) {
+   CNVideoUpscalerAdvancedSpatial = 2
+ };
+ 
++typedef NS_ENUM(NSInteger, CNFrameGenerationMode) {
++  CNFrameGenerationModeSource,
++  CNFrameGenerationModeDoubleRate,
++  CNFrameGenerationModeSmooth30To60
++};
++
+ typedef NS_ENUM(NSInteger, CNVideoDiagnosticMode) {
+   CNVideoDiagnosticModeOff = 0,
+   CNVideoDiagnosticModeHDRHeatmap = 1,
+diff --git a/Tests/ChiakiFeaturesTests/Settings/PictureSettingsTests.swift b/Tests/ChiakiFeaturesTests/Settings/PictureSettingsTests.swift
+index e8fa1d406c3f11986bb6b96693a14616340c1bdf..88713de22f9f8562a51777cafb19713bccffb3a1 100644
+--- a/Tests/ChiakiFeaturesTests/Settings/PictureSettingsTests.swift
++++ b/Tests/ChiakiFeaturesTests/Settings/PictureSettingsTests.swift
+@@ -31,6 +31,29 @@ import ComposableArchitecture
+     #expect(settings.usesGenerated120(for: .remote))
+ }
+ 
++@Test func repeatedFrameModePersistsAndAdaptsToTheStream() throws {
++    var settings = PictureSettings()
++    settings.presentationFrameRate = .smooth30To60
++    let data = try JSONEncoder().encode(settings)
++    let saved = try JSONDecoder().decode(PictureSettings.self, from: data).presentationFrameRate
++    #expect(saved == .smooth30To60)
++    func effective(fps: Int = 60, height: Int = 1080, hdr: Bool = false,
++                   screen: Int = 60, ps5: Bool = true) -> PresentationFrameRate {
++        saved.effective(sourceFPS: fps, height: height, isHDR: hdr,
++                        maximumDisplayFPS: screen, isPS5Console: ps5)
++    }
++    #expect(effective() == .smooth30To60)
++    #expect(effective(height: 720, screen: 120) == .smooth30To60)
++    #expect(effective(fps: 30) == .generated120)
++    #expect(effective(hdr: true) == .source)
++    #expect(effective(screen: 50) == .source)
++    #expect(effective(height: 540) == .source)
++    #expect(effective(ps5: false) == .source)
++    let modes = PresentationFrameRate.available(sourceFPS: 60, height: 1080, isHDR: false,
++                                               maximumDisplayFPS: 60, isPS5Console: true)
++    #expect(modes == [.source, .smooth30To60])
++}
++
+ @Test func cloudGeneratedFramesSupportHDAndFullHD() {
+     var settings = CloudPictureSettings()
+     settings.presentationFrameRate = .generated120
+diff --git a/Tools/VideoEffectsProbe/CadenceProbe.m b/Tools/VideoEffectsProbe/CadenceProbe.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..a06e80a07d5947ee3f76bb16e5342c82338f4841
+--- /dev/null
++++ b/Tools/VideoEffectsProbe/CadenceProbe.m
+@@ -0,0 +1,263 @@
++#import <CoreVideo/CoreVideo.h>
++#import <Foundation/Foundation.h>
++#import "FrameInterpolationClient.h"
++
++static uint8_t sceneLuma(size_t x, size_t y) {
++  return 48 + 80 * (((x / 48) + y / 80) % 2) + (x / 3 + y / 5) % 43;
++}
++
++// Residuals on the repeated sample approximate separately compressed duplicates:
++// sparse one-level differences, roughly 1% of 8x8 blocks at +/-8, and a few at +/-14.
++static int duplicateResidual(size_t x, size_t y, NSUInteger phase) {
++  NSUInteger block = (x / 8 * 73 + y / 8 * 37 + phase * 11) % 997;
++  int sign = (x / 8 + y / 8) % 2 ? -1 : 1;
++  if (block == 0) return sign * 14;
++  if (block <= 12) return sign * 8;
++  return (x + y) % 7 == 0;
++}
++
++// Each phase shifts a textured scene horizontally.
++static CVPixelBufferRef makeCadenceFrame(NSUInteger phase, BOOL noisy) {
++  CVPixelBufferRef frame = NULL;
++  NSDictionary *attributes = @{
++    (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
++    (NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
++  };
++  if (CVPixelBufferCreate(NULL, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
++                          (__bridge CFDictionaryRef)attributes, &frame) != kCVReturnSuccess) {
++    return NULL;
++  }
++  CVPixelBufferLockBaseAddress(frame, 0);
++  uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(frame, 0);
++  size_t stride = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
++  for (size_t y = 0; y < 720; y++) {
++    for (size_t x = 0; x < 1280; x++) {
++      size_t sceneX = x + phase * 8;
++      uint8_t level = sceneLuma(sceneX, y);
++      luma[y * stride + x] = level + (noisy ? duplicateResidual(x, y, phase) : 0);
++    }
++  }
++  memset(CVPixelBufferGetBaseAddressOfPlane(frame, 1), 128,
++         CVPixelBufferGetBytesPerRowOfPlane(frame, 1) * CVPixelBufferGetHeightOfPlane(frame, 1));
++  CVPixelBufferUnlockBaseAddress(frame, 0);
++  return frame;
++}
++
++// Compare the generated picture with ground truth at all three positions. The
++// 8-pixel translation has an exact 4-pixel midpoint, including texture detail.
++static BOOL isMidpoint(CVPixelBufferRef frame, NSUInteger phase) {
++  if (CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
++    return NO;
++  }
++  const uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(frame, 0);
++  size_t stride = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
++  unsigned errors[3] = {0};
++  for (size_t y = 20; y < 700; y += 13) {
++    for (size_t x = 20; x < 1260; x += 7) {
++      for (size_t position = 0; position < 3; position++) {
++        size_t sampleX = x + phase * 8 - 8 + 4 * position;
++        errors[position] += abs(luma[y * stride + x] - sceneLuma(sampleX, y));
++      }
++    }
++  }
++  CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
++  return errors[1] < MIN(errors[0], errors[2]);
++}
++
++typedef NS_ENUM(NSInteger, OfferResult) {
++  invalidOffer,
++  originalOnly,
++  midpointAndOriginal,
++  skipped
++};
++
++// A skipped input has no callback. Wait for either its original or the skip counter,
++// then give the serial worker a transport interval to finish before the next offer.
++static OfferResult submitFrame(CNFrameInterpolationClient *client, uint16_t sequence,
++                               NSUInteger phase, CVPixelBufferRef frame) {
++  if (!frame) {
++    return invalidOffer;
++  }
++  NSUInteger skippedBefore = [client.statistics[@"repeatedFramesSkipped"] unsignedIntegerValue];
++  dispatch_semaphore_t done = dispatch_semaphore_create(0);
++  __block BOOL midpoint = NO;
++  __block BOOL valid = YES;
++  [client offer:frame
++      sequenceNumber:sequence
++             handler:^(CVPixelBufferRef output, BOOL synthetic) {
++               if (synthetic) {
++                 valid &= !midpoint && output != frame &&
++                          CVPixelBufferGetIOSurface(output) != NULL &&
++                          CVPixelBufferGetWidth(output) == 1280 &&
++                          CVPixelBufferGetHeight(output) == 720 && isMidpoint(output, phase);
++                 midpoint = YES;
++               } else {
++                 valid &= output == frame;
++                 dispatch_semaphore_signal(done);
++               }
++             }];
++  OfferResult result = invalidOffer;
++  for (NSUInteger wait = 0; wait < 4000; wait++) {
++    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC)) == 0) {
++      result = valid ? (midpoint ? midpointAndOriginal : originalOnly) : invalidOffer;
++      break;
++    }
++    if ([client.statistics[@"repeatedFramesSkipped"] unsignedIntegerValue] > skippedBefore) {
++      result = skipped;
++      break;
++    }
++  }
++
++  [NSThread sleepForTimeInterval:1.0 / 60.0];
++  return result;
++}
++
++static OfferResult submit(CNFrameInterpolationClient *client, uint16_t sequence, NSUInteger phase,
++                          BOOL noisy) {
++  CVPixelBufferRef frame = makeCadenceFrame(phase, noisy);
++  OfferResult result = submitFrame(client, sequence, phase, frame);
++  if (frame) CVPixelBufferRelease(frame);
++  return result;
++}
++
++static BOOL expect(CNFrameInterpolationClient *client, uint16_t sequence, NSUInteger phase,
++                   BOOL noisy, OfferResult wanted) {
++  OfferResult actual = submit(client, sequence, phase, noisy);
++  if (actual != wanted) {
++    fprintf(stderr, "cadence seq=%u phase=%zu noisy=%d expected=%ld actual=%ld stats=%s\n",
++            sequence, (size_t)phase, noisy, (long)wanted, (long)actual,
++            client.statistics.description.UTF8String);
++    return NO;
++  }
++  return YES;
++}
++
++static BOOL acquire(CNFrameInterpolationClient *client, uint16_t *sequence, NSUInteger startPhase) {
++  for (NSUInteger pair = 0; pair < 12; pair++) {
++    OfferResult first = submit(client, (*sequence)++, startPhase + pair, NO);
++    OfferResult second = submit(client, (*sequence)++, startPhase + pair, YES);
++    if (pair >= 8) {
++      if (first != midpointAndOriginal || second != skipped) {
++        fprintf(stderr, "cadence stable pair=%zu got=(%ld,%ld) stats=%s\n", (size_t)pair,
++                (long)first, (long)second, client.statistics.description.UTF8String);
++        return NO;
++      }
++    } else if ((first != originalOnly && first != midpointAndOriginal) ||
++               (second != originalOnly && second != skipped)) {
++      return NO;
++    }
++  }
++  return [client.statistics[@"cadenceLocked"] boolValue];
++}
++
++static BOOL testBusyFallback(CNFrameInterpolationClient *client, uint16_t *sequence,
++                             NSUInteger nextPhase) {
++  CVPixelBufferRef next = makeCadenceFrame(nextPhase, NO);
++  CVPixelBufferRef duplicate = makeCadenceFrame(nextPhase, YES);
++  if (!next || !duplicate) {
++    if (next) CVPixelBufferRelease(next);
++    if (duplicate) CVPixelBufferRelease(duplicate);
++    return NO;
++  }
++  dispatch_semaphore_t midpointEntered = dispatch_semaphore_create(0);
++  dispatch_semaphore_t releaseMidpoint = dispatch_semaphore_create(0);
++  dispatch_semaphore_t duplicateDelivered = dispatch_semaphore_create(0);
++  __block BOOL bypassed = NO;
++  [client offer:next
++      sequenceNumber:(*sequence)++
++             handler:^(CVPixelBufferRef output, BOOL synthetic) {
++               if (synthetic) {
++                 dispatch_semaphore_signal(midpointEntered);
++                 dispatch_semaphore_wait(releaseMidpoint,
++                                         dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
++               }
++             }];
++  BOOL generated = dispatch_semaphore_wait(midpointEntered,
++                                           dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
++  if (generated) {
++    [client offer:duplicate
++        sequenceNumber:(*sequence)++
++               handler:^(CVPixelBufferRef output, BOOL synthetic) {
++                 bypassed = !synthetic && output == duplicate;
++                 dispatch_semaphore_signal(duplicateDelivered);
++               }];
++  }
++  dispatch_semaphore_signal(releaseMidpoint);
++  BOOL delivered =
++      generated && dispatch_semaphore_wait(duplicateDelivered,
++                                           dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
++  [NSThread sleepForTimeInterval:1.0 / 60.0];
++  CVPixelBufferRelease(next);
++  CVPixelBufferRelease(duplicate);
++  return delivered && bypassed && expect(client, (*sequence)++, nextPhase + 1, NO, originalOnly);
++}
++
++// Every frame has real motion confined to a small part of the image. Alternating
++// one- and two-pixel steps should not be mistaken for the duplicate phase.
++static BOOL testSlowNativeMotion(CNFrameInterpolationClient *client, uint16_t *sequence) {
++  for (NSUInteger tick = 0; tick < 24; tick++) {
++    CVPixelBufferRef frame = makeCadenceFrame(0, NO);
++    if (!frame) return NO;
++    CVPixelBufferLockBaseAddress(frame, 0);
++    uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(frame, 0);
++    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
++    size_t left = 100 + (tick / 2) * 3 + tick % 2;
++    for (size_t y = 280; y < 376; y++) {
++      for (size_t x = 0; x < 128; x++) {
++        luma[y * stride + left + x] = 165 + ((x / 7) % 2) * 48;
++      }
++    }
++    CVPixelBufferUnlockBaseAddress(frame, 0);
++    OfferResult result = submitFrame(client, (*sequence)++, 0, frame);
++    CVPixelBufferRelease(frame);
++    if (result != originalOnly) {
++      fprintf(stderr, "slow native motion tick=%zu output=%ld\n", (size_t)tick, (long)result);
++      return NO;
++    }
++  }
++  return ![client.statistics[@"cadenceLocked"] boolValue];
++}
++
++static BOOL runCadence(CNFrameInterpolationClient *client) {
++  [client setSourceFrameRate:60];
++  [client setDetectsRepeatedFrames:YES];
++  [client setEnabled:YES];
++  uint16_t sequence = UINT16_MAX - 63;
++  if (!testSlowNativeMotion(client, &sequence)) return NO;
++  for (NSUInteger tick = 0; tick < 8; tick++) {
++    if (!expect(client, sequence++, 0, tick % 2 == 1, originalOnly)) return NO;
++  }
++  for (NSUInteger phase = 0; phase < 10; phase++) {
++    if (!expect(client, sequence++, phase, NO, originalOnly)) return NO;
++  }
++  if (!acquire(client, &sequence, 10)) return NO;  // includes sequence wrap and noisy duplicates
++  // The first unexpected new content in a duplicate slot releases the lock.
++  if (!expect(client, sequence++, 22, NO, midpointAndOriginal)) return NO;
++  for (NSUInteger phase = 23; phase < 30; phase++) {
++    if (!expect(client, sequence++, phase, NO, originalOnly)) return NO;
++  }
++  if (!acquire(client, &sequence, 30)) return NO;
++  sequence += 2;
++  if (!expect(client, sequence++, 42, NO, originalOnly) ||
++      [client.statistics[@"cadenceLocked"] boolValue])
++    return NO;
++  if (!acquire(client, &sequence, 43)) return NO;
++  if (!testBusyFallback(client, &sequence, 55)) return NO;
++  if (!acquire(client, &sequence, 57)) return NO;
++  [client resetFrameHistory];
++  if (!expect(client, sequence++, 69, NO, originalOnly)) return NO;
++  [client setDetectsRepeatedFrames:NO];
++  if (!expect(client, sequence++, 70, NO, originalOnly) ||
++      !expect(client, sequence++, 71, NO, midpointAndOriginal))
++    return NO;
++  [client setDetectsRepeatedFrames:YES];
++  return expect(client, sequence++, 72, NO, originalOnly) &&
++         ![client.statistics[@"cadenceLocked"] boolValue];
++}
++
++BOOL testRepeatedFrameCadence(void) {
++  CNFrameInterpolationClient *client = [CNFrameInterpolationClient new];
++  BOOL passed = runCadence(client);
++  [client stop];
++  return passed;
++}
+diff --git a/Tools/VideoEffectsProbe/main.m b/Tools/VideoEffectsProbe/main.m
+index 4cb149d0a518d908a86f50d21746f6d10be3a486..1da6949740a14dd99e7fd5a3f91684e221bbb06d 100644
+--- a/Tools/VideoEffectsProbe/main.m
++++ b/Tools/VideoEffectsProbe/main.m
+@@ -4,6 +4,8 @@
+ #import <math.h>
+ #import "FrameInterpolationClient.h"
+ 
++BOOL testRepeatedFrameCadence(void);
++
+ typedef struct {
+   uint32_t tenBit;
+   uint32_t fullRange;
+@@ -51,8 +53,9 @@ static CVPixelBufferRef makeFrame(OSType format) {
+ }
+ 
+ static BOOL testInterpolation(CVPixelBufferRef first, CVPixelBufferRef second,
+-                              NSUInteger expectedGenerated) {
++                              NSInteger sourceFPS, NSUInteger expectedGenerated) {
+   CNFrameInterpolationClient *client = [CNFrameInterpolationClient new];
++  [client setSourceFrameRate:sourceFPS];
+   [client setEnabled:YES];
+   dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+   __block NSUInteger outputs = 0;
+@@ -524,19 +527,21 @@ int main(int argc, const char *argv[]) {
+     if (!first || !second || !tenBitFirst || !tenBitSecond) {
+       return 3;
+     }
+-    BOOL interpolation = testInterpolation(first, second, 1);
+-    BOOL tenBitFallback = testInterpolation(tenBitFirst, tenBitSecond, 0);
++    BOOL interpolation = testInterpolation(first, second, 30, 1) &&
++                         testInterpolation(first, second, 60, 1);
++    BOOL tenBitFallback = testInterpolation(tenBitFirst, tenBitSecond, 60, 0);
++    BOOL cadence = testRepeatedFrameCadence();
+     BOOL diagnostics = testColourDiagnostics(@(argv[1]));
+     CVPixelBufferRelease(first);
+     CVPixelBufferRelease(second);
+     CVPixelBufferRelease(tenBitFirst);
+     CVPixelBufferRelease(tenBitSecond);
+-    if (!interpolation || !tenBitFallback || !diagnostics) {
+-      fprintf(stderr, "FAIL: interpolation=%d tenBitFallback=%d diagnostics=%d\n", interpolation,
+-              tenBitFallback, diagnostics);
++    if (!interpolation || !tenBitFallback || !cadence || !diagnostics) {
++      fprintf(stderr, "FAIL: interpolation=%d tenBitFallback=%d cadence=%d diagnostics=%d\n", interpolation,
++              tenBitFallback, cadence, diagnostics);
+       return 1;
+     }
+-    printf("PASS: frame generation, Main10 fallback, HDR diagnostics, picture adjustments, "
++    printf("PASS: frame generation, repeated-frame cadence, Main10 fallback, HDR diagnostics, picture adjustments, "
+            "debanding and highlight roll-off\n");
+     return 0;
+   }
+diff --git a/Tools/VideoEffectsProbe/run.sh b/Tools/VideoEffectsProbe/run.sh
+index f8551d71e7ce43a6ca2a050995277f8a3edadc71..bec2056eecc6994e076c8d29c7fe5e34fc694c2a 100755
+--- a/Tools/VideoEffectsProbe/run.sh
++++ b/Tools/VideoEffectsProbe/run.sh
+@@ -6,7 +6,7 @@ mkdir -p "$build_dir"
+ xcrun clang -fobjc-arc -fmodules -mmacosx-version-min=26.0 \
+   -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations \
+   -I "$project_dir/Sources/Video" \
+-  "$project_dir/Tools/VideoEffectsProbe/main.m" \
++  "$project_dir/Tools/VideoEffectsProbe/"*.m \
+   "$project_dir/Sources/Video/FrameInterpolationClient.m" \
+   -framework Foundation -framework CoreMedia -framework CoreVideo \
+   -framework VideoToolbox -framework IOSurface -framework Metal \

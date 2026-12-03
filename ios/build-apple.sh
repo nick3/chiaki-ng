@@ -81,7 +81,7 @@ trap 'exit 143' TERM
 (
     export GIT_INDEX_FILE="$transaction/index"
     git read-tree HEAD
-    for name in package overlay macos build; do
+    for name in package overlay macos build frame-interpolation dualsense; do
         git apply --cached --recount "$script_dir/chiaki-ng-swift-$name.patch"
     done
     git diff --cached --binary --full-index --no-ext-diff --no-textconv --no-renames HEAD > "$transaction/combined.patch"

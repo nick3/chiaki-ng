@@ -1,0 +1,3468 @@
+diff --git a/Sources/ChiakiClients/Input/ControllersClient.swift b/Sources/ChiakiClients/Input/ControllersClient.swift
+index 8fa0b5c4f9f0691ff53f34d17aa95a7416f8ef44..dbe81636c3bb13c2a23644d2d701dc38c90adc14 100644
+--- a/Sources/ChiakiClients/Input/ControllersClient.swift
++++ b/Sources/ChiakiClients/Input/ControllersClient.swift
+@@ -10,6 +10,15 @@ public struct ControllersClient: Sendable {
+     /// Rumbles a controller at a strength.
+     public var testRumble: @Sendable (UInt32, Double) async throws -> Void
+ 
++    /// Plays a short game-haptics pattern and reports its actual output.
++    public var beginGameHapticsPreview: StartGameHapticsPreview
++
++    /// Starts a short adaptive-trigger test. A nonzero token identifies the accepted effect.
++    public var beginTriggerPreview: @MainActor @Sendable (UInt32, TriggerStrength) -> UInt64
++
++    /// Releases the test if it still owns this controller's triggers.
++    public var endTriggerPreview: @MainActor @Sendable (UInt32, UInt64) -> Bool
++
+     /// Shows lightbar colours on the connected controllers.
+     public var showLights: @MainActor @Sendable (ControllerLightbars) -> Void
+ 
+@@ -19,14 +28,23 @@ public struct ControllersClient: Sendable {
+     ///   - devices: Lists the connected controllers.
+     ///   - testRumble: Rumbles a controller.
+     ///   - showLights: Shows lightbar colours on the connected controllers.
++    ///   - beginTriggerPreview: Starts a test and returns its driver token.
++    ///   - endTriggerPreview: Releases a test only if its token still owns the controller.
++    ///   - beginGameHapticsPreview: Starts a controller waveform test and reports its output and outcome.
+     public init(
+         devices: @escaping @Sendable () async throws -> [ControllerDevice],
+         testRumble: @escaping @Sendable (UInt32, Double) async throws -> Void,
+-        showLights: @escaping @MainActor @Sendable (ControllerLightbars) -> Void
++        showLights: @escaping @MainActor @Sendable (ControllerLightbars) -> Void,
++        beginTriggerPreview: @escaping @MainActor @Sendable (UInt32, TriggerStrength) -> UInt64 = { _, _ in 0 },
++        endTriggerPreview: @escaping @MainActor @Sendable (UInt32, UInt64) -> Bool = { _, _ in true },
++        beginGameHapticsPreview: @escaping StartGameHapticsPreview = { _, _, _ in .unavailable }
+     ) {
+         self.devices = devices
+         self.testRumble = testRumble
+         self.showLights = showLights
++        self.beginTriggerPreview = beginTriggerPreview
++        self.endTriggerPreview = endTriggerPreview
++        self.beginGameHapticsPreview = beginGameHapticsPreview
+     }
+ }
+ 
+diff --git a/Sources/ChiakiClients/Input/GameHapticsPreview.swift b/Sources/ChiakiClients/Input/GameHapticsPreview.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..75048747e26b3159230e4d85131fd00f7ae2f820
+--- /dev/null
++++ b/Sources/ChiakiClients/Input/GameHapticsPreview.swift
+@@ -0,0 +1,28 @@
++/// Where the controller's haptics engines actually accepted a test pattern.
++public enum GameHapticsPreviewOutput: Equatable, Sendable {
++    case separateHandles
++    case combinedHandles
++}
++
++/// The terminal result delivered by the controller preview driver.
++public enum GameHapticsPreviewOutcome: Equatable, Sendable {
++    case completed
++    case cancelled
++    case disconnected
++    case failed
++    case streamStarted
++}
++
++/// A successful start owns only its own preview. Calling its cancel closure is safe after replacement.
++public enum GameHapticsPreviewStart: Sendable {
++    case playing(GameHapticsPreviewOutput, cancel: @MainActor @Sendable () -> Void)
++    case streamBusy
++    case unavailable
++    case failed
++}
++
++public typealias StartGameHapticsPreview = @MainActor @Sendable (
++    _ deviceID: UInt32,
++    _ gain: Double,
++    _ completion: @escaping @MainActor @Sendable (GameHapticsPreviewOutcome) -> Void
++) -> GameHapticsPreviewStart
+diff --git a/Sources/ChiakiFeatures/Mobile/Settings/MobileControlsSettingsPage.swift b/Sources/ChiakiFeatures/Mobile/Settings/MobileControlsSettingsPage.swift
+index f546f4dfa24eb1fd2693a8896699caf009ceaf25..118278570163381d1a34a7b48aeac6567d0c0171 100644
+--- a/Sources/ChiakiFeatures/Mobile/Settings/MobileControlsSettingsPage.swift
++++ b/Sources/ChiakiFeatures/Mobile/Settings/MobileControlsSettingsPage.swift
+@@ -163,6 +163,7 @@ private struct MobileControlsForm: View {
+                         store.send(.testRumble(device.id, strength))
+                     },
+                     connected: store.state.isConnected(key),
++                    sharesDeviceKey: store.devices.filter { $0.preferenceKey == key }.count > 1,
+                     lightbar: store.draft.lightbar
+                 )
+                 .disabled(!store.isEditable)
+@@ -1070,6 +1071,9 @@ private struct MobileControllerSettings: View {
+     /// Whether the controller is connected; when not, only its details can change.
+     let connected: Bool
+ 
++    /// The settings card represents more than one connected physical controller.
++    let sharesDeviceKey: Bool
++
+     /// The light bar setting inherited when this controller does not choose its own.
+     let lightbar: ControllerLightbar
+ 
+@@ -1099,6 +1103,12 @@ private struct MobileControllerSettings: View {
+                 ? nil
+                 : .mobileControlsSharedIdentity
+         ) {
++            if connected, let percent = device.batteryPercent {
++                MobileValueRow(
++                    device.charging ? .mobileControlsBatteryCharging : .mobileControlsBattery,
++                    verbatim: (Double(percent) / 100).formatted(.percent)
++                )
++            }
+             MobileTextEntryRow(
+                 title: .mobileControlsNickname,
+                 prompt: .mobileControlsNickname,
+@@ -1160,10 +1170,19 @@ private struct MobileControllerSettings: View {
+                 .disabled(!device.nativeHaptics && !device.rumble)
+             slider(.mobileControlsRumbleStrength, key: \.rumbleStrength, range: 0...1, step: 0.05)
+                 .disabled(!device.rumble)
+-            MobileButtonRow(.mobileControlsTestRumble) {
+-                test(preferences.rumbleStrength)
+-            }
+-            .disabled(!device.rumble)
++            #if os(iOS)
++                MobileGameHapticsPreview(
++                    device: device,
++                    preferences: preferences,
++                    sharesDeviceKey: sharesDeviceKey,
++                    connected: connected,
++                    testRumble: test
++                )
++                .id(device.id)
++            #else
++                MobileButtonRow(.mobileControlsTestRumble) { test(preferences.rumbleStrength) }
++                    .disabled(!device.rumble)
++            #endif
+         }
+     }
+ 
+@@ -1182,6 +1201,16 @@ private struct MobileControllerSettings: View {
+                 strength.title
+             }
+             .disabled(!device.adaptiveTriggers || !preferences.adaptiveTriggersEnabled)
++            #if os(iOS)
++                if sharesDeviceKey {
++                    MobileButtonRow(.mobileControlsTestTriggersOneController) {}
++                        .disabled(true)
++                } else {
++                    MobileTriggerPreviewButton(deviceID: device.id, strength: preferences.triggerStrength)
++                        .id(device.id)
++                        .disabled(!device.adaptiveTriggers || !preferences.adaptiveTriggersEnabled)
++                }
++            #endif
+         }
+     }
+ 
+diff --git a/Sources/ChiakiFeatures/Mobile/Settings/MobileGameHapticsPreview.swift b/Sources/ChiakiFeatures/Mobile/Settings/MobileGameHapticsPreview.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..46ea74620ec87a1c4fe5813973c166dd840f3b1c
+--- /dev/null
++++ b/Sources/ChiakiFeatures/Mobile/Settings/MobileGameHapticsPreview.swift
+@@ -0,0 +1,139 @@
++import ChiakiClients
++import ChiakiModels
++import ComposableArchitecture
++import Observation
++import SwiftUI
++
++/// Tracks the renderer response and ignores callbacks for earlier previews.
++@MainActor @Observable final class GameHapticsPreviewState {
++    enum Status: Equatable {
++        case idle
++        case playing(GameHapticsPreviewOutput)
++        case completed(GameHapticsPreviewOutput)
++        case streamBusy
++        case unavailable
++        case interrupted
++        case disconnected
++        case failed
++    }
++
++    private(set) var status: Status = .idle
++    @ObservationIgnored private var request: UUID?
++    @ObservationIgnored private var cancelDriver: (@MainActor @Sendable () -> Void)?
++
++    func start(deviceID: UInt32, gain: Double, using driver: StartGameHapticsPreview) {
++        stop()
++        let id = UUID()
++        request = id
++        switch driver(deviceID, gain, { [weak self] outcome in self?.finish(outcome, request: id) }) {
++        case let .playing(output, cancel):
++            cancelDriver = cancel
++            status = .playing(output)
++        case .streamBusy: status = .streamBusy
++        case .unavailable: status = .unavailable
++        case .failed: status = .failed
++        }
++        if cancelDriver == nil { request = nil }
++    }
++
++    func stop() {
++        request = nil
++        let cancel = cancelDriver
++        cancelDriver = nil
++        status = .idle
++        cancel?()
++    }
++
++    private func finish(_ outcome: GameHapticsPreviewOutcome, request id: UUID) {
++        guard request == id, case let .playing(output) = status else { return }
++        request = nil
++        cancelDriver = nil
++        switch outcome {
++        case .completed: status = .completed(output)
++        case .streamStarted: status = .streamBusy
++        case .disconnected: status = .disconnected
++        case .cancelled: status = .interrupted
++        case .failed: status = .failed
++        }
++    }
++}
++
++#if os(iOS)
++    struct MobileGameHapticsPreview: View {
++        let device: ControllerDevice
++        let preferences: ControllerPreferences
++        let sharesDeviceKey: Bool
++        let connected: Bool
++        let testRumble: (Double) -> Void
++
++        @Dependency(\.controllers) private var controllers
++        @Environment(\.scenePhase) private var scenePhase
++        @State private var preview = GameHapticsPreviewState()
++
++        private var isPlaying: Bool {
++            if case .playing = preview.status { return true }
++            return false
++        }
++
++        private var blocked: LocalizedStringResource? {
++            if !connected { return .mobileControlsHapticTestDisconnected }
++            if sharesDeviceKey { return .mobileControlsHapticTestOneController }
++            if preferences.hapticFeedback != .automatic { return .mobileControlsHapticTestAutomatic }
++            if preferences.hapticStrength <= 0 { return .mobileControlsHapticTestZero }
++            return nil
++        }
++
++        var body: some View {
++            VStack(alignment: .leading, spacing: 0) {
++                MobileButtonRow(.mobileControlsTestRumble) { testRumble(preferences.rumbleStrength) }
++                    .disabled(!connected || !device.rumble || sharesDeviceKey || isPlaying || preferences.rumbleStrength <= 0)
++                if device.nativeHaptics || device.name.localizedCaseInsensitiveContains("DualSense") {
++                    Divider().padding(.leading, 16)
++                    gameHaptics
++                }
++            }
++        }
++
++        private var gameHaptics: some View {
++            VStack(alignment: .leading, spacing: 0) {
++                MobileButtonRow(isPlaying ? .mobileControlsStopHapticTest : .mobileControlsTestGameHaptics) {
++                    if isPlaying {
++                        preview.stop()
++                    } else {
++                        preview.start(deviceID: device.id, gain: preferences.hapticStrength, using: controllers.beginGameHapticsPreview)
++                    }
++                }
++                .disabled(blocked != nil)
++                Text(blocked ?? detail)
++                    .font(.footnote)
++                    .foregroundStyle(.secondary)
++                    .padding(.horizontal, 16)
++                    .padding(.bottom, 10)
++            }
++            .onDisappear { preview.stop() }
++            .onChange(of: scenePhase) { _, phase in
++                if phase != .active { preview.stop() }
++            }
++            .onChange(of: canTest) { _, enabled in
++                if !enabled { preview.stop() }
++            }
++        }
++
++        private var canTest: Bool { blocked == nil }
++
++        private var detail: LocalizedStringResource {
++            switch preview.status {
++            case .idle: .mobileControlsHapticTestPattern
++            case .playing(.separateHandles): .mobileControlsHapticTestPlayingSeparate
++            case .playing(.combinedHandles): .mobileControlsHapticTestPlayingCombined
++            case .completed(.separateHandles): .mobileControlsHapticTestDoneSeparate
++            case .completed(.combinedHandles): .mobileControlsHapticTestDoneCombined
++            case .streamBusy: .mobileControlsHapticTestStream
++            case .unavailable: .mobileControlsHapticTestUnavailable
++            case .interrupted: .mobileControlsHapticTestInterrupted
++            case .disconnected: .mobileControlsHapticTestDisconnected
++            case .failed: .mobileControlsHapticTestFailed
++            }
++        }
++    }
++#endif
+diff --git a/Sources/ChiakiFeatures/Mobile/Settings/MobileTriggerPreviewButton.swift b/Sources/ChiakiFeatures/Mobile/Settings/MobileTriggerPreviewButton.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d843a9602ce3cef52eef973c6e2712363fc7d9c
+--- /dev/null
++++ b/Sources/ChiakiFeatures/Mobile/Settings/MobileTriggerPreviewButton.swift
+@@ -0,0 +1,93 @@
++import ChiakiClients
++import ChiakiModels
++import ComposableArchitecture
++import Observation
++import SwiftUI
++
++/// Owns the short settings preview while the controller page is visible.
++@MainActor @Observable final class AdaptiveTriggerPreview {
++    enum Status: Equatable {
++        case idle
++        case testing
++        case failed
++    }
++
++    private(set) var status: Status = .idle
++
++    @ObservationIgnored private var timeout: Task<Void, Never>?
++    @ObservationIgnored private var release: (() -> Bool)?
++
++    func start(deviceID: UInt32, strength: TriggerStrength, controllers: ControllersClient, clock: any Clock<Duration>) {
++        stop()
++        let token = controllers.beginTriggerPreview(deviceID, strength)
++        guard token != 0 else {
++            status = .failed
++            return
++        }
++        release = {
++            if controllers.endTriggerPreview(deviceID, token) { return true }
++            // Keep cleanup alive if the view is dismissed while the device is busy.
++            // A replaced token cannot cancel another preview or the game's effect.
++            Task { @MainActor in
++                for _ in 0..<2 {
++                    try? await clock.sleep(for: .milliseconds(150))
++                    if controllers.endTriggerPreview(deviceID, token) { break }
++                }
++            }
++            return false
++        }
++        status = .testing
++        timeout = Task { [weak self] in
++            do {
++                try await clock.sleep(for: .seconds(2))
++            } catch {
++                return
++            }
++            guard !Task.isCancelled else { return }
++            self?.stop()
++        }
++    }
++
++    func stop() {
++        timeout?.cancel()
++        timeout = nil
++        if let release {
++            self.release = nil
++            status = release() ? .idle : .failed
++        }
++    }
++}
++
++#if os(iOS)
++    struct MobileTriggerPreviewButton: View {
++        let deviceID: UInt32
++        let strength: TriggerStrength
++
++        @Dependency(\.controllers) private var controllers
++        @Dependency(\.continuousClock) private var clock
++        @Environment(\.scenePhase) private var scenePhase
++        @Environment(\.isEnabled) private var isEnabled
++        @State private var preview = AdaptiveTriggerPreview()
++
++        var body: some View {
++            MobileButtonRow(title) {
++                preview.start(deviceID: deviceID, strength: strength, controllers: controllers, clock: clock)
++            }
++            .onDisappear { preview.stop() }
++            .onChange(of: scenePhase) { _, phase in
++                if phase != .active { preview.stop() }
++            }
++            .onChange(of: isEnabled) { _, enabled in
++                if !enabled { preview.stop() }
++            }
++        }
++
++        private var title: LocalizedStringResource {
++            switch preview.status {
++            case .idle: .mobileControlsTestTriggers
++            case .testing: .mobileControlsTestingTriggers
++            case .failed: .mobileControlsTestTriggersFailed
++            }
++        }
++    }
++#endif
+diff --git a/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift b/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift
+index 3279adbf209c93d0cc2eb000e8ee748e6543f80a..4153e3c47b84ac767580c3d56688609918fa7c92 100644
+--- a/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift
++++ b/Sources/ChiakiFeatures/Playback/StreamDiagnosticsReport.swift
+@@ -700,9 +700,35 @@ extension StreamDiagnosticsReport {
+         if serverMeasured {
+             sections.insert(serverSection, at: 1)
+         }
++        if let feedbackSection { sections.append(feedbackSection) }
+         return sections
+     }
+ 
++    /// Host rumble messages and haptic audio can both arrive during one session.
++    var feedbackSection: Section? {
++        guard let route = stats.controllerFeedbackRoute else { return nil }
++        let output: LocalizedStringResource = switch route {
++        case .off: .playbackFeedbackRouteOff
++        case .coreHapticsStereo: .playbackFeedbackRouteStereo
++        case .coreHapticsCombined: .playbackFeedbackRouteCombined
++        case .rumble: .playbackFeedbackRouteRumble
++        case .usbAudio: .playbackFeedbackRouteUSB
++        case .bluetoothReports: .playbackFeedbackRouteBluetooth
++        }
++        var rows = [
++            Row(.playbackFeedbackOutput, output),
++            Row(.playbackFeedbackHostHapticBlocks, counter(stats.consoleHapticCallbacks)),
++            Row(.playbackFeedbackHostRumble, counter(stats.consoleRumbleCommands))
++        ]
++        if route == .coreHapticsStereo || route == .coreHapticsCombined {
++            rows.append(Row(.playbackFeedbackScheduled, counter(stats.nonSilentHapticBuffers)))
++            if stats.failedHapticBuffers > 0 {
++                rows.append(Row(.playbackFeedbackFailed, counter(stats.failedHapticBuffers), .warning))
++            }
++        }
++        return Section(title: .playbackFeedbackSection, rows: rows)
++    }
++
+     /// Network section with bitrate, throughput, jitter, packet counters, drops, errors and traffic marking
+     /// where available.
+     var networkSection: Section {
+diff --git a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+index df8c41fc0b05b84d9f61e41192fe72b6aecc854e..b299c1316faff81fb3a772ba86bc13644d0f2bb9 100644
+--- a/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
++++ b/Sources/ChiakiFeatures/Resources/Localizable.xcstrings
+@@ -11273,6 +11273,40 @@
+         }
+       }
+     },
++    "mobile.controls.battery" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Battery"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "电量"
++          }
++        }
++      }
++    },
++    "mobile.controls.batteryCharging" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Battery (Charging)"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "电量（充电中）"
++          }
++        }
++      }
++    },
+     "mobile.controls.buttonMapping" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -11874,13 +11908,234 @@
+         "en" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Haptic Strength"
++            "value" : "Game Haptics Strength"
+           }
+         },
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "震动反馈强度"
++            "value" : "游戏触觉强度"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestAutomatic" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Choose Automatic under Game Haptics to test."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "请将“游戏触觉”设为“自动”，再运行测试。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestDisconnected" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "The controller disconnected. Reconnect it to run the test."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "手柄已断开，重新连接后可测试。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestDoneCombined" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Test finished using combined output."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "测试已结束，握把合并输出。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestDoneSeparate" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Test finished using separate left and right handles."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "测试已结束，左右握把独立输出。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestFailed" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "The controller could not play the test. Tap to retry."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "手柄未能播放测试效果，轻点重试。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestInterrupted" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "The test was interrupted. Tap to try again."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "测试已中断，轻点可重试。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestOneController" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Connect one controller of this model to run the tests."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "测试时请只连接一只该型号手柄。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestPattern" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Feel the left handle, then the right, followed by a rising texture on both."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "先感受左握把，再感受右握把，最后是双侧渐强的纹理。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestPlayingCombined" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Playing both channels through the combined handle output."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "正在通过握把合并输出双侧效果。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestPlayingSeparate" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Playing through the left and right handles independently."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "正在向左右握把独立输出。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestStream" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Game haptics are in use by a stream. Test again after streaming."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "串流正在使用游戏触觉，结束串流后可重试。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestUnavailable" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Game haptics are unavailable on this controller connection."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "当前手柄连接无法播放游戏触觉。"
++          }
++        }
++      }
++    },
++    "mobile.controls.hapticTestZero" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Increase Game Haptics Strength above zero to test."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "请将“游戏触觉强度”调高到零以上，再运行测试。"
+           }
+         }
+       }
+@@ -11891,13 +12146,13 @@
+         "en" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Haptics"
++            "value" : "Game Haptics"
+           }
+         },
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "震动反馈"
++            "value" : "游戏触觉"
+           }
+         }
+       }
+@@ -12639,13 +12894,13 @@
+         "en" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Rumble Strength"
++            "value" : "Standard Vibration Strength"
+           }
+         },
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "震动强度"
++            "value" : "普通震动强度"
+           }
+         }
+       }
+@@ -12701,6 +12956,23 @@
+         }
+       }
+     },
++    "mobile.controls.stopHapticTest" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Stop Game Haptics Test"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "停止游戏触觉测试"
++          }
++        }
++      }
++    },
+     "mobile.controls.streamMenu" : {
+       "extractionState" : "manual",
+       "localizations" : {
+@@ -12752,19 +13024,104 @@
+         }
+       }
+     },
++    "mobile.controls.testGameHaptics" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Test Game Haptics"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "测试游戏触觉"
++          }
++        }
++      }
++    },
+     "mobile.controls.testRumble" : {
+       "extractionState" : "manual",
+       "localizations" : {
+         "en" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Test Rumble"
++            "value" : "Test Standard Vibration"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "测试普通震动"
++          }
++        }
++      }
++    },
++    "mobile.controls.testTriggers" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Test Adaptive Triggers"
+           }
+         },
+         "zh-Hans" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "测试震动"
++            "value" : "测试自适应扳机"
++          }
++        }
++      }
++    },
++    "mobile.controls.testTriggersFailed" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Trigger test failed. Tap to retry."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "扳机测试失败，轻点重试"
++          }
++        }
++      }
++    },
++    "mobile.controls.testTriggersOneController" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Connect one controller of this model to test its triggers"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "测试扳机时请只连接一只该型号手柄"
++          }
++        }
++      }
++    },
++    "mobile.controls.testingTriggers" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Gently press L2 and R2 now"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "现在轻按 L2 和 R2"
+           }
+         }
+       }
+@@ -26464,6 +26821,210 @@
+         }
+       }
+     },
++    "playback.feedback.failed" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Core Haptics blocks failed"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Core Haptics 调度失败的波形块"
++          }
++        }
++      }
++    },
++    "playback.feedback.hostHapticBlocks" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Console haptic messages"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "主机触觉数据消息"
++          }
++        }
++      }
++    },
++    "playback.feedback.hostRumble" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Nonzero console rumble commands"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "主机非零普通震动指令"
++          }
++        }
++      }
++    },
++    "playback.feedback.output" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Waveform output"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "游戏触觉输出"
++          }
++        }
++      }
++    },
++    "playback.feedback.routeBluetooth" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Bluetooth waveform reports"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "蓝牙波形报告"
++          }
++        }
++      }
++    },
++    "playback.feedback.routeCombined" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Core Haptics · combined handles"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Core Haptics · 合并握把"
++          }
++        }
++      }
++    },
++    "playback.feedback.routeOff" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Off"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "关闭"
++          }
++        }
++      }
++    },
++    "playback.feedback.routeRumble" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Standard rumble"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "普通震动"
++          }
++        }
++      }
++    },
++    "playback.feedback.routeStereo" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Core Haptics · separate handles"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Core Haptics · 左右握把独立"
++          }
++        }
++      }
++    },
++    "playback.feedback.routeUSB" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "USB audio"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "USB 音频"
++          }
++        }
++      }
++    },
++    "playback.feedback.scheduled" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Non-silent blocks scheduled"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "已调度非静音波形块"
++          }
++        }
++      }
++    },
++    "playback.feedback.section" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Controller feedback"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "手柄反馈"
++          }
++        }
++      }
++    },
+     "playback.menu.colourBrightness" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/Sources/ChiakiModels/Input/ControllerDevice.swift b/Sources/ChiakiModels/Input/ControllerDevice.swift
+index 5e622f5773606b15068f0406a421c234b1790935..ef9eed0f3456361ff49eacb8fe117decafd0b714 100644
+--- a/Sources/ChiakiModels/Input/ControllerDevice.swift
++++ b/Sources/ChiakiModels/Input/ControllerDevice.swift
+@@ -45,6 +45,11 @@ public struct ControllerDevice: Equatable, Sendable, Identifiable {
+     /// Whether it has adaptive triggers.
+     public let adaptiveTriggers: Bool
+ 
++    /// Last charge reported by a connected controller.
++    public let batteryPercent: Int?
++    /// Whether the controller reports that it is charging.
++    public let charging: Bool
++
+     /// The maker family.
+     public let family: ControllerFamily
+ 
+@@ -70,7 +75,8 @@ public struct ControllerDevice: Equatable, Sendable, Identifiable {
+     public init(id: UInt32, preferenceKey: String, name: String, transport: String,
+                 individual: Bool, rumble: Bool, lights: Bool, motion: Bool, touchpad: Bool,
+                 waveform: Bool = false, adaptiveTriggers: Bool = false,
+-                family: ControllerFamily = .playStation, hdRumble: Bool = false) {
++                family: ControllerFamily = .playStation, hdRumble: Bool = false,
++                batteryPercent: Int? = nil, charging: Bool = false) {
+         self.id = id
+         self.preferenceKey = preferenceKey
+         self.name = name
+@@ -84,6 +90,8 @@ public struct ControllerDevice: Equatable, Sendable, Identifiable {
+         self.adaptiveTriggers = adaptiveTriggers
+         self.family = family
+         self.hdRumble = hdRumble
++        self.batteryPercent = batteryPercent
++        self.charging = charging
+     }
+ 
+     /// Whether this is the keyboard and mouse.
+diff --git a/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift b/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift
+index 323aa277cbf26f825aadfe2be6107c0208f9346c..28e3a6f29750e1ae24c0afafabfa9084a83124ce 100644
+--- a/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift
++++ b/Sources/ChiakiModels/Stream/Session/RenderStatistics.swift
+@@ -6,6 +6,22 @@ import Foundation
+ /// Counters accumulate from the start of the stream. A value the player did not report reads as zero or
+ /// `false`, except ``frameGenerationGenerated``, which is `nil` while frame generation is not running.
+ public struct RenderStatistics: Equatable, Sendable {
++    /// Output configured for player one's haptic waveform.
++    public enum ControllerFeedbackRoute: Equatable, Sendable {
++        case off, coreHapticsStereo, coreHapticsCombined, rumble, usbAudio, bluetoothReports
++    }
++
++    /// Absent when there is no controller and the console has sent no feedback.
++    public var controllerFeedbackRoute: ControllerFeedbackRoute?
++    /// Haptic audio callbacks received from the console, including silent buffers.
++    public var consoleHapticCallbacks = 0
++    /// Conventional rumble commands with nonzero motor strength from the console.
++    public var consoleRumbleCommands = 0
++    /// Non-silent haptic blocks successfully scheduled by the current renderer.
++    public var nonSilentHapticBuffers = 0
++    /// PCM buffers that the current Core Haptics renderer failed to schedule.
++    public var failedHapticBuffers = 0
++
+     /// Video units received.
+     public var received = 0
+     /// Video bytes received.
+diff --git a/Sources/ChiakiNG/Clients/Input/ConsoleFeedbackIntensity.swift b/Sources/ChiakiNG/Clients/Input/ConsoleFeedbackIntensity.swift
+index 710c9865c9dd0959ce824b9402f2aa99ab4599be..cf9cbd82d36746ad28720def10014db61f329022 100644
+--- a/Sources/ChiakiNG/Clients/Input/ConsoleFeedbackIntensity.swift
++++ b/Sources/ChiakiNG/Clients/Input/ConsoleFeedbackIntensity.swift
+@@ -17,9 +17,10 @@ struct ConsoleFeedbackIntensity: Equatable {
+     /// - Returns: `1` for controllers that apply the console's intensity themselves, otherwise the scale the
+     ///   intensity byte stands for.
+     func softwareScale(for device: ControllerDevice) -> Double {
+-        device.nativeHaptics
+-            ? 1
+-            : Double(chiaki_bridge.ConsoleFeedback.scale_of(haptic))
++        #if !os(iOS)
++            if device.nativeHaptics { return 1 }
++        #endif
++        return Double(chiaki_bridge.ConsoleFeedback.scale_of(haptic))
+     }
+ 
+     /// The intensity with its trigger level no stronger than a controller's trigger strength.
+diff --git a/Sources/ChiakiNG/Clients/Input/HapticRouter.swift b/Sources/ChiakiNG/Clients/Input/HapticRouter.swift
+index bf428cdaa35013f7744ce3a0b3192624251df77f..affa6966a077a4aeb06c586efd7d79e92e078c25 100644
+--- a/Sources/ChiakiNG/Clients/Input/HapticRouter.swift
++++ b/Sources/ChiakiNG/Clients/Input/HapticRouter.swift
+@@ -8,8 +8,9 @@ import Video
+ 
+ /// Chooses where player one's haptic waveform plays and keeps the player configured for it.
+ ///
+-/// A DualSense plays haptics over USB audio when wired and over Bluetooth haptic reports when wireless,
+-/// falling back to Core Haptics; other controllers play them on their rumble motors. A native route the
++/// iPadOS sends effects to the selected GameController device through Core Haptics. macOS uses USB
++/// audio or Bluetooth haptic reports on a DualSense, with Core Haptics as a fallback. Other controllers
++/// play them on their rumble motors. A native route the
+ /// controller is not ready for yet is retried by `HapticRouteRetry`. A wired DualSense also plays PS5 cloud
+ /// controller speaker sounds on its own speaker when they are wanted.
+ @MainActor
+@@ -95,15 +96,23 @@ final class HapticRouter {
+         }
+     }
+ 
+-    private static var coreHapticsAvailable: Bool {
+-        GCController.controllers().contains { controller in
+-            guard controller.productCategory.hasPrefix("DualSense"),
+-                  let localities = controller.haptics?.supportedLocalities else {
+-                return false
++    #if os(iOS)
++        /// The exact GameController object owned by the selected SDL MFi input device.
++        private static func mfiController(for id: UInt32) -> GCController? {
++            guard let pointer = nx_input_copy_mfi_controller(id) else { return nil }
++            return Unmanaged<GCController>.fromOpaque(pointer).takeRetainedValue()
++        }
++    #else
++        private static var coreHapticsAvailable: Bool {
++            GCController.controllers().contains { controller in
++                guard controller.productCategory.hasPrefix("DualSense"),
++                      let localities = controller.haptics?.supportedLocalities else {
++                    return false
++                }
++                return localities.contains(.leftHandle) && localities.contains(.rightHandle)
+             }
+-            return localities.contains(.leftHandle) && localities.contains(.rightHandle)
+         }
+-    }
++    #endif
+ 
+     private nonisolated static func waveformReports(for id: UInt32) -> (UnsafePointer<UInt8>, Float) -> Bool {
+         { pcm, gain in
+@@ -241,14 +250,24 @@ final class HapticRouter {
+         let next: CNHapticRoute = preferred == .bluetoothReports && !waveform
+             ? .coreHaptics
+             : preferred
+-        if route == .rumble, next == .coreHaptics, !Self.coreHapticsAvailable {
+-            return .rumble
+-        }
++        let controller: GCController?
++        #if os(iOS)
++            controller = Self.mfiController(for: device.id)
++            if route == .rumble, next == .coreHaptics, controller?.haptics == nil {
++                return .rumble
++            }
++        #else
++            controller = nil
++            if route == .rumble, next == .coreHaptics, !Self.coreHapticsAvailable {
++                return .rumble
++            }
++        #endif
+         let active = environment.player.configureControllerFeedbackDevice(
+             device.id, route: next, hapticGain: Float(gain),
+             reports: next == .bluetoothReports
+                 ? Self.waveformReports(for: device.id)
+-                : nil
++                : nil,
++            controller: controller
+         )
+         guard active == .none, device.rumble else {
+             return active
+diff --git a/Sources/ChiakiNG/Clients/Input/RumbleDriver.swift b/Sources/ChiakiNG/Clients/Input/RumbleDriver.swift
+index c51cdd2f317b26e7c2e179aeb756820495d2e193..cd99bf95758bb4911fe0f8860ab0263ff6a8a88c 100644
+--- a/Sources/ChiakiNG/Clients/Input/RumbleDriver.swift
++++ b/Sources/ChiakiNG/Clients/Input/RumbleDriver.swift
+@@ -434,12 +434,12 @@ actor RumbleEngine {
+             return sent
+         }
+         guard route == .bluetoothReports else {
+-            backend.rumble(
++            let accepted = backend.rumble(
+                 device,
+                 level: level,
+                 console: intensity.limited(by: preferences.triggerStrength)
+             )
+-            return sent + 1
++            return accepted ? sent + 1 : sent
+         }
+         let next = handoff.sending(level)
+         if handoff == .haptics, next == .consoleRumble {
+diff --git a/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift b/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift
+index bf256c1f8ad977fba421dcb6922cf32515024638..fe557727ac8edf2461a2ce19ca5e556be1ef42cf 100644
+--- a/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift
++++ b/Sources/ChiakiNG/Playback/Live/NativeStreamPlayer.swift
+@@ -120,6 +120,24 @@ final class NativeStreamPlayer: StreamPlayer {
+         var statistics = StreamStatisticsReader.statistics(of: native.streamStatistics())
+         read(native.surfaceStatistics(), into: &statistics)
+         read(native.requestedStream(), into: &statistics)
++        let feedback = native.controllerFeedbackDiagnostics()
++        let callbacks = feedback["sourceCallbacks"]?.intValue ?? 0
++        let rumbles = feedback["sourceActiveRumbles"]?.intValue ?? 0
++        if (feedback["device"]?.intValue ?? 0) != 0 || callbacks > 0 || rumbles > 0 {
++            statistics.consoleHapticCallbacks = callbacks
++            statistics.consoleRumbleCommands = rumbles
++            statistics.nonSilentHapticBuffers = feedback["nonSilentWritten"]?.intValue ?? 0
++            statistics.failedHapticBuffers = feedback["reportsWriteFailed"]?.intValue ?? 0
++            switch CNHapticRoute(rawValue: feedback["route"]?.intValue ?? 0) ?? CNHapticRoute.none {
++            case .coreHaptics:
++                statistics.controllerFeedbackRoute = feedback["separateHandles"]?.boolValue == true
++                    ? .coreHapticsStereo : .coreHapticsCombined
++            case .rumble: statistics.controllerFeedbackRoute = .rumble
++            case .usbAudio: statistics.controllerFeedbackRoute = .usbAudio
++            case .bluetoothReports: statistics.controllerFeedbackRoute = .bluetoothReports
++            default: statistics.controllerFeedbackRoute = .off
++            }
++        }
+         let interpolation = native.frameGenerationStatistics
+         statistics.frameGenerationGenerated = interpolation["generated"]?.intValue
+         if native.frameGenerationMode == .smooth30To60 {
+diff --git a/Sources/ChiakiNG/Playback/Live/SDLControllerBackend.swift b/Sources/ChiakiNG/Playback/Live/SDLControllerBackend.swift
+index 8f55578dc852195f518292550775f96f7259087b..bb73cc0957a447569ebbda1e29bf93c79e17a65a 100644
+--- a/Sources/ChiakiNG/Playback/Live/SDLControllerBackend.swift
++++ b/Sources/ChiakiNG/Playback/Live/SDLControllerBackend.swift
+@@ -4,6 +4,10 @@ import ChiakiDiagnostics
+ import Foundation
+ import CryptoKit
+ import CInput
++#if os(iOS)
++    import GameController
++    import Video
++#endif
+ 
+ /// Extends the controllers client with its native implementation.
+ extension ControllersClient {
+@@ -23,6 +27,19 @@ extension ControllersClient {
+             },
+             showLights: { lightbars in
+                 lights.show(lightbars)
++            },
++            beginTriggerPreview: { id, strength in
++                nx_input_begin_trigger_preview(id, strength.applied(toConsoleLevel: 1))
++            },
++            endTriggerPreview: { id, token in
++                nx_input_end_trigger_preview(id, token)
++            },
++            beginGameHapticsPreview: { id, gain, completion in
++                #if os(iOS)
++                    SDLControllerBackend.beginGameHapticsPreview(id, gain: gain, completion: completion)
++                #else
++                    .unavailable
++                #endif
+             }
+         )
+     }
+@@ -75,7 +92,9 @@ extension ControllersClient {
+                                     lights: device.rgb, motion: device.gyro, touchpad: device.touchpad,
+                                     waveform: device.waveform, adaptiveTriggers: device.triggers,
+                                     family: ControllerFamily(rawValue: Int(device.family)) ?? .generic,
+-                                    hdRumble: device.hd_rumble)
++                                    hdRumble: device.hd_rumble,
++                                    batteryPercent: device.battery_percent >= 0 ? Int(device.battery_percent) : nil,
++                                    charging: device.charging)
+         }
+     }
+     /// Normalises a Bluetooth address style serial to lowercase hyphen-separated pairs so the same controller
+@@ -102,12 +121,14 @@ extension ControllersClient {
+     /// - Throws: `InputFailure.unavailable` when the controller cannot rumble.
+     func testRumble(_ id: UInt32, strength: Double) async throws {
+         let level = RumbleLevel(left: 255, right: 255, strength: strength)
+-        let byte = UInt8(level.low >> 8)
+-        if nx_input_dualsense_rumble(id, byte, byte, 1, 1) {
+-            try? await Task.sleep(for: .milliseconds(250))
+-            _ = nx_input_dualsense_rumble(id, 0, 0, 1, 1)
+-            return
+-        }
++        #if !os(iOS)
++            let byte = UInt8(level.low >> 8)
++            if nx_input_dualsense_rumble(id, byte, byte, 1, 1) {
++                try? await Task.sleep(for: .milliseconds(250))
++                _ = nx_input_dualsense_rumble(id, 0, 0, 1, 1)
++                return
++            }
++        #endif
+         guard rumble(id, level: level, duration: 250) else {
+             throw InputFailure.unavailable
+         }
+@@ -121,12 +142,16 @@ extension ControllersClient {
+     /// - Returns: `true` when the controller accepted the rumble.
+     @discardableResult nonisolated func rumble(_ device: ControllerDevice, level: RumbleLevel,
+                                                console: ConsoleFeedbackIntensity) -> Bool {
+-        guard device.nativeHaptics else {
++        #if os(iOS)
+             return rumble(device.id, level: level)
+-        }
+-        return nx_input_dualsense_rumble(
+-            device.id, UInt8(level.low >> 8), UInt8(level.high >> 8), console.trigger, console.haptic
+-        )
++        #else
++            guard device.nativeHaptics else {
++                return rumble(device.id, level: level)
++            }
++            return nx_input_dualsense_rumble(
++                device.id, UInt8(level.low >> 8), UInt8(level.high >> 8), console.trigger, console.haptic
++            )
++        #endif
+     }
+     /// Plays a rumble level through SDL for the given duration.
+     /// - Parameters:
+@@ -262,3 +287,36 @@ extension ControllersClient {
+         }
+     }
+ }
++
++#if os(iOS)
++    extension SDLControllerBackend {
++        fileprivate static func beginGameHapticsPreview(
++            _ id: UInt32,
++            gain: Double,
++            completion: @escaping @MainActor @Sendable (GameHapticsPreviewOutcome) -> Void
++        ) -> GameHapticsPreviewStart {
++            guard let pointer = nx_input_copy_mfi_controller(id) else { return .unavailable }
++            let controller = Unmanaged<GCController>.fromOpaque(pointer).takeRetainedValue()
++            let preview = CNGameHapticsPreview()
++            let route = preview.start(on: controller, gain: Float(gain)) { outcome in
++                let result: GameHapticsPreviewOutcome = switch outcome {
++                case .completed: .completed
++                case .cancelled: .cancelled
++                case .disconnected: .disconnected
++                case .failed: .failed
++                case .streamStarted: .streamStarted
++                @unknown default: .failed
++                }
++                Task { @MainActor in completion(result) }
++            }
++            switch route {
++            case .stereoHandles: return .playing(.separateHandles, cancel: { preview.cancel() })
++            case .combinedHandles: return .playing(.combinedHandles, cancel: { preview.cancel() })
++            case .streamBusy: return .streamBusy
++            case .unavailable: return .unavailable
++            case .failed: return .failed
++            @unknown default: return .failed
++            }
++        }
++    }
++#endif
+diff --git a/Sources/Video/ControllerHapticsRenderer.h b/Sources/Video/ControllerHapticsRenderer.h
+index 5f174e0e788a05fdf3b8e1f8e2ec3d7c2defbc75..429b0c5d8d4ad2940ee2d7a9ffd489a552aa5d08 100644
+--- a/Sources/Video/ControllerHapticsRenderer.h
++++ b/Sources/Video/ControllerHapticsRenderer.h
+@@ -4,13 +4,18 @@
+ NS_ASSUME_NONNULL_BEGIN
+ 
+ @interface CNControllerHapticsRenderer : NSObject
++@property(nonatomic, readonly) BOOL separateHandles;
+ @property(nonatomic, readonly) NSUInteger submittedBuffers;
+ @property(nonatomic, readonly) NSUInteger renderedBuffers;
++// Successfully scheduled blocks with a nonzero shaped envelope or transient.
++@property(nonatomic, readonly) NSUInteger nonSilentRenderedBuffers;
+ @property(nonatomic, readonly) NSUInteger failedBuffers;
+ @property(nonatomic, readonly) NSUInteger droppedBuffers;
+ - (nullable instancetype)initWithController:(GCController *)controller;
+ - (void)submitPCM:(const uint8_t *)pcm length:(size_t)length gain:(float)gain;
+ - (void)stop;
++// Called off the renderer queue when a settings preview yields the controller to gameplay.
++- (void)stopAndWait;
+ @end
+ 
+ NS_ASSUME_NONNULL_END
+diff --git a/Sources/Video/ControllerHapticsRenderer.mm b/Sources/Video/ControllerHapticsRenderer.mm
+index 82c3b2c3fd1896a4729baf8dfcff5aee230221e1..ce2e856784dd39a7fa107745ca3aeed534bccb48 100644
+--- a/Sources/Video/ControllerHapticsRenderer.mm
++++ b/Sources/Video/ControllerHapticsRenderer.mm
+@@ -80,6 +80,7 @@ typedef NS_ENUM(NSInteger, CNHapticEngineHealth) {
+ 
+ typedef NS_ENUM(NSInteger, CNHapticBlockOutcome) {
+   CNHapticBlockRendered,
++  CNHapticBlockRenderedNonSilent,
+   CNHapticBlockDropped,
+   CNHapticBlockFailed,
+ };
+@@ -110,6 +111,7 @@ @implementation CNControllerHapticsRenderer {
+   NSTimeInterval _silenceDeadline;
+   NSUInteger _submittedBuffers;
+   NSUInteger _renderedBuffers;
++  NSUInteger _nonSilentRenderedBuffers;
+   NSUInteger _failedBuffers;
+   NSUInteger _droppedBuffers;
+ }
+@@ -120,20 +122,11 @@ @implementation CNControllerHapticsRenderer {
+ 
+ - (nullable instancetype)initWithController:(GCController *)controller {
+   self = [super init];
+-  if (!self || !controller.haptics ||
+-      ![controller.haptics.supportedLocalities containsObject:GCHapticsLocalityLeftHandle] ||
+-      ![controller.haptics.supportedLocalities containsObject:GCHapticsLocalityRightHandle]) {
++  if (!self || !controller.haptics) {
+     return nil;
+   }
+   _queue = dispatch_queue_create("io.streetpea.chiaki.controller-haptics", DISPATCH_QUEUE_SERIAL);
+   dispatch_set_target_queue(_queue, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+-  CHHapticEngine *left = [controller.haptics createEngineWithLocality:GCHapticsLocalityLeftHandle];
+-  CHHapticEngine *right =
+-      [controller.haptics createEngineWithLocality:GCHapticsLocalityRightHandle];
+-  if (!left || !right) {
+-    return nil;
+-  }
+-  _engines = @[ left, right ];
+   _transientPlayers = [NSMutableArray arrayWithCapacity:CNHapticTransientLimit];
+   const CNHapticShaperTuning tuning = CNHapticShaperDefaultTuning();
+   for (auto &shaper : _shapers) {
+@@ -141,8 +134,7 @@ - (nullable instancetype)initWithController:(GCController *)controller {
+   }
+   _phase = CNHapticRendererIdle;
+   _health = CNHapticEngineReady;
+-  if (![self preparePlayers]) {
+-    [self stopEngines];
++  if (![self prepareEnginesFor:controller.haptics]) {
+     return nil;
+   }
+   __weak CNControllerHapticsRenderer *weakSelf = self;
+@@ -163,6 +155,32 @@ - (nullable instancetype)initWithController:(GCController *)controller {
+   return self;
+ }
+ 
++- (BOOL)prepareEnginesFor:(GCDeviceHaptics *)haptics {
++  NSSet<GCHapticsLocality> *localities = haptics.supportedLocalities;
++  if ([localities containsObject:GCHapticsLocalityLeftHandle] &&
++      [localities containsObject:GCHapticsLocalityRightHandle]) {
++    CHHapticEngine *left = [haptics createEngineWithLocality:GCHapticsLocalityLeftHandle];
++    CHHapticEngine *right = [haptics createEngineWithLocality:GCHapticsLocalityRightHandle];
++    if (left && right) {
++      _engines = @[left, right];
++      if ([self preparePlayers]) return YES;
++      [self stopEngines];
++    }
++  }
++#if TARGET_OS_IOS
++  // Some MFi profiles expose a single actuator group instead of separate handles.
++  for (GCHapticsLocality locality in @[GCHapticsLocalityHandles, GCHapticsLocalityDefault]) {
++    if (![locality isEqual:GCHapticsLocalityDefault] && ![localities containsObject:locality]) continue;
++    CHHapticEngine *engine = [haptics createEngineWithLocality:locality];
++    if (!engine) continue;
++    _engines = @[engine];
++    if ([self preparePlayers]) return YES;
++    [self stopEngines];
++  }
++#endif
++  return NO;
++}
++
+ - (nullable CHHapticPattern *)continuousPatternLasting:(NSTimeInterval)duration {
+   CHHapticEventParameter *intensity =
+       [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity
+@@ -376,18 +394,42 @@ - (CNHapticBlockOutcome)renderBlock:(const video::HapticBlock &)pending {
+   if ([CNControllerHapticsRenderer uptime] - pending.arrival > CNHapticStaleNanoseconds) {
+     return CNHapticBlockDropped;
+   }
+-  NSTimeInterval now = std::fmax(_engines[0].currentTime, _engines[1].currentTime);
++  NSTimeInterval now = std::fmax(_engines.firstObject.currentTime, _engines.lastObject.currentTime);
+   CNHapticScheduleDecision decision = CNHapticScheduleBlock(_continuation, now, blocks[0].duration);
+   if (decision.action == CNHapticScheduleDrop) {
+     return CNHapticBlockDropped;
+   }
+   double scale = blocks[0].duration > 0 ? decision.duration / blocks[0].duration : 1.0;
+-  BOOL scheduled = [self scheduleBlock:blocks[0] side:0 start:decision.start scale:scale];
+-  scheduled = [self scheduleBlock:blocks[1] side:1 start:decision.start scale:scale] && scheduled;
++  if (_engines.count == 1) {
++    // Both envelopes describe the same PCM timestamps. Keep the stronger impulse at each one.
++    for (size_t i = 0; i < blocks[0].pointCount; ++i) {
++      if (blocks[1].points[i].intensity > blocks[0].points[i].intensity) {
++        blocks[0].points[i] = blocks[1].points[i];
++      }
++    }
++    if (blocks[1].transientCount && (!blocks[0].transientCount ||
++        blocks[1].transient.intensity > blocks[0].transient.intensity)) {
++      blocks[0].transient = blocks[1].transient;
++      blocks[0].transientCount = 1;
++    }
++  }
++  BOOL scheduled = YES;
++  for (NSUInteger side = 0; side < _engines.count; ++side) {
++    scheduled = [self scheduleBlock:blocks[side] side:side start:decision.start scale:scale] && scheduled;
++  }
+   _continuation = decision.start + decision.duration;
+   _silenceDeadline = _continuation + CNHapticSilenceGrace;
+   [self armSilenceAfter:_silenceDeadline - now];
+-  return scheduled ? CNHapticBlockRendered : CNHapticBlockFailed;
++  if (!scheduled) return CNHapticBlockFailed;
++  for (NSUInteger side = 0; side < _engines.count; ++side) {
++    const auto &block = blocks[side];
++    const auto points = std::span{block.points}.first(block.pointCount);
++    if ((block.transientCount && block.transient.intensity > 0) ||
++        std::any_of(points.begin(), points.end(), [](const auto &point) { return point.intensity > 0; })) {
++      return CNHapticBlockRenderedNonSilent;
++    }
++  }
++  return CNHapticBlockRendered;
+ }
+ 
+ - (void)submitPCM:(const uint8_t *)pcm length:(size_t)length gain:(float)gain {
+@@ -431,6 +473,9 @@ - (void)drain {
+     const CNHapticBlockOutcome outcome = [self renderBlock:*next];
+     const std::lock_guard lock(_lock);
+     switch (outcome) {
++      case CNHapticBlockRenderedNonSilent:
++        _nonSilentRenderedBuffers++;
++        [[fallthrough]];
+       case CNHapticBlockRendered:
+         _renderedBuffers++;
+         break;
+@@ -444,6 +489,10 @@ - (void)drain {
+   }
+ }
+ 
++- (BOOL)separateHandles {
++  return _engines.count == 2;
++}
++
+ - (NSUInteger)submittedBuffers {
+   const std::lock_guard lock(_lock);
+   return _submittedBuffers;
+@@ -454,6 +503,11 @@ - (NSUInteger)renderedBuffers {
+   return _renderedBuffers;
+ }
+ 
++- (NSUInteger)nonSilentRenderedBuffers {
++  const std::lock_guard lock(_lock);
++  return _nonSilentRenderedBuffers;
++}
++
+ - (NSUInteger)failedBuffers {
+   const std::lock_guard lock(_lock);
+   return _failedBuffers;
+@@ -484,9 +538,20 @@ - (void)stop {
+     for (id<CHHapticPatternPlayer> player in self->_players) {
+       [player sendParameters:[self silentParameters] atTime:CHHapticTimeImmediate error:nil];
+     }
++    for (id<CHHapticPatternPlayer> player in self->_players) {
++      [player stopAtTime:CHHapticTimeImmediate error:nil];
++    }
++    for (id<CHHapticPatternPlayer> player in self->_transientPlayers) {
++      [player stopAtTime:CHHapticTimeImmediate error:nil];
++    }
+     [self stopEngines];
+     [self->_transientPlayers removeAllObjects];
+   });
+ }
+ 
++- (void)stopAndWait {
++  [self stop];
++  dispatch_sync(_queue, ^{});
++}
++
+ @end
+diff --git a/Sources/Video/GameHapticsPreview.mm b/Sources/Video/GameHapticsPreview.mm
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f2bb509b61253a73b97afe691bd495713b65e82
+--- /dev/null
++++ b/Sources/Video/GameHapticsPreview.mm
+@@ -0,0 +1,174 @@
++#import "GameHapticsPreviewInternal.h"
++#import "ControllerHapticsRenderer.h"
++#import "HapticShaper.h"
++#import <TargetConditionals.h>
++#if TARGET_OS_IOS
++#import <UIKit/UIKit.h>
++#endif
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++namespace {
++constexpr int framesPerBlock = 48;
++constexpr int blockCount = 84;
++constexpr int64_t blockInterval = framesPerBlock * int64_t{NSEC_PER_SEC} / CNHapticShaperSampleRate;
++constexpr double tau = 6.283185307179586;
++
++double pulse(double time, double duration, double hz) {
++  if (time <= 0 || time >= duration) return 0;
++  const double envelope = std::min({1.0, time / .018, (duration - time) / .035});
++  return envelope * std::sin(tau * hz * time);
++}
++
++std::array<int16_t, framesPerBlock * 2> sampleBlock(int block) {
++  std::array<int16_t, framesPerBlock * 2> pcm{};
++  for (int i = 0; i < framesPerBlock; ++i) {
++    const double t = static_cast<double>(block * framesPerBlock + i) / static_cast<double>(CNHapticShaperSampleRate);
++    double left = .52 * pulse(t - .04, .23, 75);
++    double right = .52 * pulse(t - .38, .23, 140);
++    const double texture = t - .72;
++    if (texture > 0 && texture < .52) {
++      const double ramp = std::min(texture / .36, 1.0);
++      left += .46 * ramp * pulse(texture, .52, 95);
++      right += .46 * ramp * pulse(texture, .52, 165);
++    }
++    pcm[2 * i] = static_cast<int16_t>(std::lround(left * 32767));
++    pcm[2 * i + 1] = static_cast<int16_t>(std::lround(right * 32767));
++  }
++  return pcm;
++}
++
++// Main-thread only. Weak owners avoid a stale busy flag when an abandoned player is released.
++NSHashTable *streamOwners() {
++  static NSHashTable *owners = [NSHashTable weakObjectsHashTable];
++  return owners;
++}
++NSMutableSet<CNGameHapticsPreview *> *previews() {
++  static NSMutableSet *active = [NSMutableSet new];
++  return active;
++}
++}
++
++@implementation CNGameHapticsPreview {
++  GCController *_controller;
++  CNControllerHapticsRenderer *_renderer;
++  dispatch_source_t _timer;
++  void (^_completion)(CNGameHapticsPreviewOutcome);
++  NSTimeInterval _started;
++  float _gain;
++  int _nextBlock;
++}
++
+++ (void)streamWillStart:(id)owner {
++  NSAssert(NSThread.isMainThread, @"Stream setup must run on the main thread");
++  [streamOwners() addObject:owner];
++  for (CNGameHapticsPreview *preview in previews().allObjects) {
++    [preview finish:CNGameHapticsPreviewOutcomeStreamStarted];
++  }
++}
++
+++ (void)streamDidFinish:(id)owner {
++  NSAssert(NSThread.isMainThread, @"Stream teardown must run on the main thread");
++  [streamOwners() removeObject:owner];
++}
++
++- (CNGameHapticsPreviewRoute)startOnController:(GCController *)controller
++                                         gain:(float)gain
++                                   completion:(void (^)(CNGameHapticsPreviewOutcome))completion {
++  NSAssert(NSThread.isMainThread, @"Start the preview on the main thread");
++  [self cancel];
++  if (streamOwners().count) return CNGameHapticsPreviewRouteStreamBusy;
++  if (!controller.haptics || !std::isfinite(gain) || gain <= 0 ||
++      ![GCController.controllers containsObject:controller]) {
++    return CNGameHapticsPreviewRouteUnavailable;
++  }
++#if TARGET_OS_IOS
++  if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
++    return CNGameHapticsPreviewRouteUnavailable;
++  }
++#endif
++  for (CNGameHapticsPreview *other in previews().allObjects) {
++    if (other->_controller == controller) [other cancel];
++  }
++  _renderer = [[CNControllerHapticsRenderer alloc] initWithController:controller];
++  if (!_renderer) return CNGameHapticsPreviewRouteFailed;
++  _controller = controller;
++  _gain = std::min(gain, 2.4f);
++  _completion = [completion copy];
++  _nextBlock = 0;
++  _started = NSProcessInfo.processInfo.systemUptime;
++  [previews() addObject:self];
++
++  NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++  [center addObserver:self selector:@selector(disconnected:) name:GCControllerDidDisconnectNotification
++               object:controller];
++#if TARGET_OS_IOS
++  [center addObserver:self selector:@selector(resigning:) name:UIApplicationWillResignActiveNotification object:nil];
++#endif
++  _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++  __weak CNGameHapticsPreview *weakSelf = self;
++  dispatch_source_set_event_handler(_timer, ^{ [weakSelf tick]; });
++  dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, blockInterval, NSEC_PER_MSEC);
++  dispatch_resume(_timer);
++  return _renderer.separateHandles ? CNGameHapticsPreviewRouteStereoHandles
++                                   : CNGameHapticsPreviewRouteCombinedHandles;
++}
++
++- (void)tick {
++  if (!_renderer) return;
++  // Also catch a disconnect that happened while the engines were being opened.
++  if ((_nextBlock % 16 == 0 || _nextBlock == blockCount) &&
++      ![GCController.controllers containsObject:_controller]) {
++    [self finish:CNGameHapticsPreviewOutcomeDisconnected];
++    return;
++  }
++  if (_renderer.failedBuffers || _renderer.droppedBuffers ||
++      NSProcessInfo.processInfo.systemUptime - _started > 2.0) {
++    [self finish:CNGameHapticsPreviewOutcomeFailed];
++    return;
++  }
++  if (_nextBlock < blockCount) {
++    const auto pcm = sampleBlock(_nextBlock++);
++    [_renderer submitPCM:reinterpret_cast<const uint8_t *>(pcm.data()) length:sizeof(pcm) gain:_gain];
++  } else if (_renderer.renderedBuffers == blockCount) {
++    [self finish:_renderer.nonSilentRenderedBuffers > 0 ? CNGameHapticsPreviewOutcomeCompleted
++                                                       : CNGameHapticsPreviewOutcomeFailed];
++  }
++}
++
++- (void)disconnected:(NSNotification *)note {
++  GCController *disconnected = note.object;
++  if (!NSThread.isMainThread) {
++    dispatch_async(dispatch_get_main_queue(), ^{ [self disconnected:note]; });
++    return;
++  }
++  if (_controller == disconnected) [self finish:CNGameHapticsPreviewOutcomeDisconnected];
++}
++
++#if TARGET_OS_IOS
++- (void)resigning:(NSNotification *)note {
++  [self cancel];
++}
++#endif
++
++- (void)cancel {
++  NSAssert(NSThread.isMainThread, @"Cancel the preview on the main thread");
++  [self finish:CNGameHapticsPreviewOutcomeCancelled];
++}
++
++- (void)finish:(CNGameHapticsPreviewOutcome)result {
++  if (!_renderer) return;
++  [NSNotificationCenter.defaultCenter removeObserver:self];
++  dispatch_source_cancel(_timer);
++  _timer = nil;
++  [_renderer stopAndWait];
++  _renderer = nil;
++  _controller = nil;
++  void (^completion)(CNGameHapticsPreviewOutcome) = _completion;
++  _completion = nil;
++  [previews() removeObject:self];
++  dispatch_async(dispatch_get_main_queue(), ^{ completion(result); });
++}
++@end
+diff --git a/Sources/Video/GameHapticsPreviewInternal.h b/Sources/Video/GameHapticsPreviewInternal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3545b1a0123f996b9920c4832f57342b4204d1a
+--- /dev/null
++++ b/Sources/Video/GameHapticsPreviewInternal.h
+@@ -0,0 +1,7 @@
++#import "GameHapticsPreview.h"
++
++/// Access on the main thread. Preparing a stream takes priority over any settings preview.
++@interface CNGameHapticsPreview (Playback)
+++ (void)streamWillStart:(nonnull id)owner;
+++ (void)streamDidFinish:(nonnull id)owner;
++@end
+diff --git a/Sources/Video/LiveVideoPlayer.mm b/Sources/Video/LiveVideoPlayer.mm
+index 8232956dbc21b5864e2046c14221b764b92fbb44..a9a3a84c347ee8b4adfef631eca70443dd5925bb 100644
+--- a/Sources/Video/LiveVideoPlayer.mm
++++ b/Sources/Video/LiveVideoPlayer.mm
+@@ -26,6 +26,7 @@
+ #include "chiaki_bridge/stream.hpp"
+ 
+ #import "ControllerHapticsRenderer.h"
++#import "GameHapticsPreviewInternal.h"
+ #import "FrameInterpolationClient.h"
+ #import "LiveEncodedVideo.h"
+ #import "StatusCodes.h"
+@@ -1173,6 +1174,7 @@ - (void)concludeStream:(NSString *)diagnostics then:(dispatch_block_t)deliver {
+     [self->_frameInterpolation stop];
+     [self->_surface close];
+     self->_failureDiagnostics = failureDiagnostics;
++    [CNGameHapticsPreview streamDidFinish:self];
+     deliver();
+   });
+ }
+@@ -1230,6 +1232,7 @@ - (void)startConsoleForAccount:(NSData *)accountID
+   stream->set_reconnect_after_drop(self.reconnectAfterDrop);
+   stream->set_text_entry(self.consoleTextEntryEnabled);
+   [self resetFeedbackSlots];
++  [CNGameHapticsPreview streamWillStart:self];
+   _phase.store(CNPlayerRunning);
+   const chiaki_bridge::Bytes account = [CNLiveVideoPlayer bytesOf:accountID];
+   const chiaki_bridge::Bytes hardware = [CNLiveVideoPlayer bytesOf:hardwareID];
+@@ -1302,6 +1305,7 @@ - (void)startCloudForAccount:(NSData *)accountID
+     start.datacenter.ask_within = std::chrono::milliseconds{
+         selectTimeout > 0 && selectTimeout <= UINT32_MAX ? selectTimeout : 0};
+   }
++  [CNGameHapticsPreview streamWillStart:self];
+   _phase.store(CNPlayerRunning);
+   const chiaki_bridge::Bytes account = [CNLiveVideoPlayer bytesOf:accountID];
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+@@ -1445,6 +1449,14 @@ - (CNHapticRoute)configureControllerFeedbackDevice:(uint32_t)device
+                                              route:(CNHapticRoute)route
+                                         hapticGain:(float)hapticGain
+                                            reports:(nullable CNHapticReportHandler)reports {
++  return [self configureControllerFeedbackDevice:device route:route hapticGain:hapticGain
++                                         reports:reports controller:nil];
++}
++- (CNHapticRoute)configureControllerFeedbackDevice:(uint32_t)device
++                                             route:(CNHapticRoute)route
++                                        hapticGain:(float)hapticGain
++                                           reports:(nullable CNHapticReportHandler)reports
++                                        controller:(nullable GCController *)selectedController {
+   float gain = [CNLiveVideoPlayer clampedHapticGain:hapticGain];
+   if (device == 0) {
+     route = CNHapticRouteNone;
+@@ -1455,6 +1467,9 @@ - (CNHapticRoute)configureControllerFeedbackDevice:(uint32_t)device
+   _lock.lock();
+   BOOL keepsRenderer = _hapticRoute == CNHapticRouteCoreHaptics && _hapticsRenderer &&
+                        _feedbackDevice == device && route == CNHapticRouteCoreHaptics;
++#if TARGET_OS_IOS
++  keepsRenderer = keepsRenderer && selectedController != nil;
++#endif
+   _lock.unlock();
+   if (keepsRenderer && [self keepHapticsRendererForDevice:device gain:gain]) {
+     return CNHapticRouteCoreHaptics;
+@@ -1493,6 +1508,11 @@ - (CNHapticRoute)configureControllerFeedbackDevice:(uint32_t)device
+   }
+   CNControllerHapticsRenderer *renderer = nil;
+   if (route == CNHapticRouteCoreHaptics) {
++#if TARGET_OS_IOS
++    if (selectedController) {
++      renderer = [[CNControllerHapticsRenderer alloc] initWithController:selectedController];
++    }
++#else
+     for (GCController *controller in GCController.controllers) {
+       if (controller.haptics && [controller.productCategory hasPrefix:@"DualSense"] &&
+           [controller.haptics.supportedLocalities containsObject:GCHapticsLocalityLeftHandle] &&
+@@ -1503,6 +1523,7 @@ - (CNHapticRoute)configureControllerFeedbackDevice:(uint32_t)device
+         }
+       }
+     }
++#endif
+   }
+ 
+   _lock.lock();
+@@ -1616,6 +1637,8 @@ - (NSInteger)takeMotionSettings {
+   }
+   return @{
+     @"device" : @(device),
++    @"route" : @(route),
++    @"separateHandles" : @(renderer.separateHandles),
+     @"waveformEnabled" : @(route != CNHapticRouteNone && route != CNHapticRouteRumble),
+     @"rumbleHaptics" : @(route == CNHapticRouteRumble),
+     @"usbAudioOpened" : @(_hapticAudioOpened.load(std::memory_order_relaxed)),
+@@ -1625,11 +1648,13 @@ - (NSInteger)takeMotionSettings {
+     @"reportsQueued" : @(_hapticReportsQueued.load(std::memory_order_relaxed)),
+     @"reportsRejected" : @(_hapticReportsRejected.load(std::memory_order_relaxed)),
+     @"reportsWritten" : @(renderer.renderedBuffers),
++    @"nonSilentWritten" : @(renderer.nonSilentRenderedBuffers),
+     @"reportsWriteFailed" : @(renderer.failedBuffers),
+     @"reportsExpired" : @(renderer.droppedBuffers),
+     @"averageWriteUS" : @0,
+     @"maximumWriteUS" : @0,
+     @"sourceRumbleCallbacks" : @(source.rumbles),
++    @"sourceActiveRumbles" : @(source.active_rumbles),
+     @"sourceCallbacks" : @(source.callbacks),
+     @"sourceBytes" : @(source.bytes),
+     @"sourceMalformed" : @(source.malformed),
+@@ -1909,6 +1934,7 @@ - (void)startKakusanGuestWithInvitation:(NSString *)invitation
+   _routeConsole = CNStreamConsoleUnknown;
+   _startedAt = CFAbsoluteTimeGetCurrent();
+   [self resetFeedbackSlots];
++  [CNGameHapticsPreview streamWillStart:self];
+   _phase.store(CNPlayerRunning);
+   const BOOL forcesPortGuessing = _portGuessingForced;
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+diff --git a/Sources/Video/include/GameHapticsPreview.h b/Sources/Video/include/GameHapticsPreview.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..842b3bb3a026689179f258b3a1d5014bccd7a747
+--- /dev/null
++++ b/Sources/Video/include/GameHapticsPreview.h
+@@ -0,0 +1,32 @@
++#import <Foundation/Foundation.h>
++#import <GameController/GameController.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++typedef NS_ENUM(NSInteger, CNGameHapticsPreviewRoute) {
++  CNGameHapticsPreviewRouteStereoHandles,
++  CNGameHapticsPreviewRouteCombinedHandles,
++  CNGameHapticsPreviewRouteStreamBusy,
++  CNGameHapticsPreviewRouteUnavailable,
++  CNGameHapticsPreviewRouteFailed,
++};
++
++typedef NS_ENUM(NSInteger, CNGameHapticsPreviewOutcome) {
++  CNGameHapticsPreviewOutcomeCompleted,
++  CNGameHapticsPreviewOutcomeCancelled,
++  CNGameHapticsPreviewOutcomeDisconnected,
++  CNGameHapticsPreviewOutcomeFailed,
++  CNGameHapticsPreviewOutcomeStreamStarted,
++};
++
++/// Settings-only PCM preview. Start and cancel on the main thread. Completion is delivered once,
++/// on the main queue, only for a start that returned a handle route.
++NS_SWIFT_UI_ACTOR
++@interface CNGameHapticsPreview : NSObject
++- (CNGameHapticsPreviewRoute)startOnController:(nullable GCController *)controller
++                                         gain:(float)gain
++                                   completion:(void (^)(CNGameHapticsPreviewOutcome outcome))completion
++    NS_SWIFT_NAME(start(on:gain:completion:));
++- (void)cancel;
++@end
++NS_ASSUME_NONNULL_END
+diff --git a/Sources/Video/include/LiveVideoPlayer.h b/Sources/Video/include/LiveVideoPlayer.h
+index 8a77bab8451e84d6b85cdc406f2929fb4b49e0e3..ad7644cff78c9b24250a1c4ab200ffff46bd1f98 100644
+--- a/Sources/Video/include/LiveVideoPlayer.h
++++ b/Sources/Video/include/LiveVideoPlayer.h
+@@ -7,6 +7,8 @@ typedef NSView CNPlatformView;
+ #import <UIKit/UIKit.h>
+ typedef UIView CNPlatformView;
+ #endif
++#import <GameController/GCController.h>
++#import "GameHapticsPreview.h"
+ #import "RenderStatistics.h"
+ #import "VideoOptions.h"
+ #include "chiaki_bridge/catalog.hpp"
+@@ -260,6 +262,11 @@ typedef struct {
+                                              route:(CNHapticRoute)route
+                                         hapticGain:(float)hapticGain
+                                            reports:(nullable CNHapticReportHandler)reports;
++- (CNHapticRoute)configureControllerFeedbackDevice:(uint32_t)device
++                                             route:(CNHapticRoute)route
++                                        hapticGain:(float)hapticGain
++                                           reports:(nullable CNHapticReportHandler)reports
++                                        controller:(nullable GCController *)controller;
+ - (NSDictionary<NSString *, NSNumber *> *)controllerFeedbackDiagnostics;
+ - (void)submitLoginPIN:(NSString *)pin completion:(void (^)(BOOL accepted))completion;
+ - (BOOL)submitControllerPasscode:(NSString *)passcode pad:(NSInteger)pad;
+diff --git a/Tests/ChiakiFeaturesTests/Playback/StreamDiagnosticsLabelTests.swift b/Tests/ChiakiFeaturesTests/Playback/StreamDiagnosticsLabelTests.swift
+index c07dc5400cc30c838de5797582446b09cd35694d..6ea6223a57c960c3dd8ef00e90c9fbd9e25f7417 100644
+--- a/Tests/ChiakiFeaturesTests/Playback/StreamDiagnosticsLabelTests.swift
++++ b/Tests/ChiakiFeaturesTests/Playback/StreamDiagnosticsLabelTests.swift
+@@ -536,3 +536,24 @@ private extension ImageRenderer {
+         cgImage.map { CGFloat($0.width) / scale } ?? 0
+     }
+ }
++
++@Test func feedbackDistinguishesCoreHapticsFromSourceRumble() throws {
++    var stats = RenderStatistics()
++    func report() -> StreamDiagnosticsReport {
++        StreamDiagnosticsReport(telemetry: .init(statistics: stats), history: .init(), datacenter: nil)
++    }
++    #expect(report().feedbackSection == nil)
++    stats.controllerFeedbackRoute = .coreHapticsStereo
++    stats.consoleHapticCallbacks = 12
++    stats.consoleRumbleCommands = 3
++    stats.nonSilentHapticBuffers = 8
++    let rows = try #require(report().feedbackSection).rows
++    #expect(shown(rows[0].value) == "Core Haptics · separate handles")
++    #expect(rows.dropFirst().map { shown($0.value) } == ["12", "3", "8"])
++    stats.controllerFeedbackRoute = .coreHapticsCombined
++    #expect(try shown(#require(report().feedbackSection).rows[0].value) == "Core Haptics · combined handles")
++    stats.controllerFeedbackRoute = .rumble
++    let fallback = try #require(report().feedbackSection)
++    #expect(shown(fallback.rows[0].value) == "Standard rumble")
++    #expect(fallback.rows.count == 3)
++}
+diff --git a/Tests/ChiakiFeaturesTests/Settings/AdaptiveTriggerPreviewTests.swift b/Tests/ChiakiFeaturesTests/Settings/AdaptiveTriggerPreviewTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fc80f5278ef9b14ffdd395fcde846d328abf074
+--- /dev/null
++++ b/Tests/ChiakiFeaturesTests/Settings/AdaptiveTriggerPreviewTests.swift
+@@ -0,0 +1,59 @@
++import ChiakiClients
++import ChiakiModels
++import ComposableArchitecture
++import Testing
++@testable import ChiakiFeatures
++
++@MainActor
++@Suite struct AdaptiveTriggerPreviewTests {
++    @MainActor private final class Driver {
++        var nextToken: UInt64 = 1
++        var releases: [UInt64] = []
++        var ids: [UInt32] = []
++
++        var client: ControllersClient {
++            var value = ControllersClient.testValue
++            value.beginTriggerPreview = { _, _ in self.nextToken }
++            value.endTriggerPreview = { id, token in
++                self.ids.append(id)
++                self.releases.append(token)
++                return true
++            }
++            return value
++        }
++    }
++
++    @Test func timeoutAndRetap() async {
++        let preview = AdaptiveTriggerPreview()
++        let driver = Driver()
++        let clock = TestClock()
++        preview.start(deviceID: 10, strength: .strong, controllers: driver.client, clock: clock)
++        await clock.advance(by: .seconds(1))
++        #expect(preview.status == .testing)
++        driver.nextToken = 2
++        preview.start(deviceID: 11, strength: .medium, controllers: driver.client, clock: clock)
++        #expect(driver.releases == [1])
++        await clock.advance(by: .seconds(1))
++        #expect(preview.status == .testing)
++        #expect(driver.releases == [1])
++        await clock.advance(by: .seconds(1))
++        #expect(preview.status == .idle)
++        #expect(driver.ids == [10, 11])
++        #expect(driver.releases == [1, 2])
++    }
++
++    @Test func dismissAndReject() async {
++        let preview = AdaptiveTriggerPreview()
++        let driver = Driver()
++        let clock = TestClock()
++        preview.start(deviceID: 10, strength: .weak, controllers: driver.client, clock: clock)
++        preview.stop()
++        preview.stop()
++        await clock.advance(by: .seconds(3))
++        #expect(driver.releases == [1])
++        driver.nextToken = 0
++        preview.start(deviceID: 10, strength: .weak, controllers: driver.client, clock: clock)
++        #expect(preview.status == .failed)
++        #expect(driver.releases == [1])
++    }
++}
+diff --git a/Tests/ChiakiFeaturesTests/Settings/GameHapticsPreviewTests.swift b/Tests/ChiakiFeaturesTests/Settings/GameHapticsPreviewTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcf3da1f81ab49684a91ef63fe69add700853d2f
+--- /dev/null
++++ b/Tests/ChiakiFeaturesTests/Settings/GameHapticsPreviewTests.swift
+@@ -0,0 +1,70 @@
++import ChiakiClients
++import Testing
++@testable import ChiakiFeatures
++
++@MainActor
++@Suite struct GameHapticsPreviewTests {
++    @MainActor private final class Driver {
++        var output = GameHapticsPreviewOutput.separateHandles
++        var instances: [UInt32] = []
++        var gains: [Double] = []
++        var cancellations: [UInt32] = []
++        var callbacks: [@MainActor @Sendable (GameHapticsPreviewOutcome) -> Void] = []
++
++        var start: StartGameHapticsPreview {
++            { id, gain, callback in
++                self.instances.append(id)
++                self.gains.append(gain)
++                self.callbacks.append(callback)
++                return .playing(self.output, cancel: { self.cancellations.append(id) })
++            }
++        }
++    }
++
++    @Test func reportsActualRouteAndRejectsOldCompletion() {
++        let state = GameHapticsPreviewState()
++        let driver = Driver()
++        state.start(deviceID: 7, gain: 0.8, using: driver.start)
++        #expect(state.status == .playing(.separateHandles))
++        driver.output = .combinedHandles
++        state.start(deviceID: 9, gain: 1.2, using: driver.start)
++        driver.callbacks[0](.cancelled)
++        #expect(state.status == .playing(.combinedHandles))
++        driver.callbacks[1](.completed)
++        #expect(state.status == .completed(.combinedHandles))
++        #expect(driver.instances == [7, 9])
++        #expect(driver.gains == [0.8, 1.2])
++        #expect(driver.cancellations == [7])
++    }
++
++    @Test func reportsUnavailabilityAndStreamInterruption() {
++        let state = GameHapticsPreviewState()
++        state.start(deviceID: 4, gain: 1, using: { _, _, _ in .streamBusy })
++        #expect(state.status == .streamBusy)
++        state.start(deviceID: 4, gain: 1, using: { _, _, _ in .unavailable })
++        #expect(state.status == .unavailable)
++        state.start(deviceID: 4, gain: 1, using: { _, _, _ in .failed })
++        #expect(state.status == .failed)
++        let driver = Driver()
++        state.start(deviceID: 4, gain: 1, using: driver.start)
++        driver.callbacks.last?(.streamStarted)
++        #expect(state.status == .streamBusy)
++        state.start(deviceID: 4, gain: 1, using: driver.start)
++        driver.callbacks.last?(.disconnected)
++        #expect(state.status == .disconnected)
++        state.start(deviceID: 4, gain: 1, using: driver.start)
++        driver.callbacks.last?(.failed)
++        #expect(state.status == .failed)
++    }
++
++    @Test func dismissalCancelsOnlyThisInstance() {
++        let state = GameHapticsPreviewState()
++        let driver = Driver()
++        state.start(deviceID: 4, gain: 1, using: driver.start)
++        state.stop()
++        state.stop()
++        driver.callbacks.last?(.completed)
++        #expect(state.status == .idle)
++        #expect(driver.cancellations == [4])
++    }
++}
+diff --git a/Tests/Native/NativeCoreTests/bridge-facts.cpp b/Tests/Native/NativeCoreTests/bridge-facts.cpp
+index fa3ce14f31691651b48c5ac92381390f2b53aaf9..f1b37fb3340977eafe7193ff922957dc9d30dc19 100644
+--- a/Tests/Native/NativeCoreTests/bridge-facts.cpp
++++ b/Tests/Native/NativeCoreTests/bridge-facts.cpp
+@@ -227,6 +227,9 @@ class BridgeFacts {
+     assert((heard.rumbles() ==
+             std::vector<chiaki_bridge_testing::RecordingListener::Rumble>{
+                 {0, 200, 90}}));
++    assert(feedback.accept({.seat = first, .fact = controllers::Rumble{.left = 0, .right = 0}}));
++    const auto counts = feedback.statistics();
++    assert(counts.rumbles == 2 && counts.active_rumbles == 1);
+   }
+ 
+ #if CHIAKI_KAKUSAN
+diff --git a/Tests/Native/NativeCoreTests/dualsense.cpp b/Tests/Native/NativeCoreTests/dualsense.cpp
+index 6a70221474a559e3f48b6b6d2573b437c71e0913..95e45030ed8ae7df92a90e6bc558de064e86c803 100644
+--- a/Tests/Native/NativeCoreTests/dualsense.cpp
++++ b/Tests/Native/NativeCoreTests/dualsense.cpp
+@@ -154,10 +154,13 @@ static int test_effect_reports(void) {
+   return 0;
+ }
+ 
++extern "C" int test_mfi_triggers(void);
++
+ int main(void) {
+   int (*tests[])(void) = {
+       test_wave_stream,
+       test_effect_reports,
++      test_mfi_triggers,
+   };
+   for (size_t index = 0; index < sizeof tests / sizeof tests[0]; index++) {
+     int result = tests[index]();
+@@ -166,6 +169,6 @@ int main(void) {
+       return result;
+     }
+   }
+-  std::puts("PASS: waveform PCM encoding and DualSense effect reports");
++  std::puts("PASS: waveform PCM encoding, DualSense reports and GameController trigger translation");
+   return 0;
+ }
+diff --git a/Tests/Native/NativeCoreTests/input.c b/Tests/Native/NativeCoreTests/input.c
+index cf37dd5c1d2ecb4bbdb82364a0775877b3fab397..727f59816322b376df23b5053640d537b1681ebd 100644
+--- a/Tests/Native/NativeCoreTests/input.c
++++ b/Tests/Native/NativeCoreTests/input.c
+@@ -121,6 +121,73 @@ static int test_lights(SDL_JoystickID id) {
+   }
+   return 0;
+ }
++typedef struct {
++  int writes;
++  uint8_t left, right, reduction;
++  bool reject;
++} trigger_sink;
++
++static bool record_virtual_triggers(void* context, const void* data, int size) {
++  const uint8_t* packet = data;
++  trigger_sink* sink = context;
++  if (size != 47 || packet[0] != 0x0c || packet[1] != 0x40) return false;
++  sink->writes++;
++  sink->left = packet[21];
++  sink->right = packet[10];
++  sink->reduction = packet[36];
++  return !sink->reject;
++}
++
++static int test_trigger_preview(void) {
++  SDL_VirtualJoystickDesc pad;
++  SDL_INIT_INTERFACE(&pad);
++  pad.type = SDL_JOYSTICK_TYPE_GAMEPAD;
++  pad.vendor_id = 0x054c;
++  pad.product_id = 0x0ce6;
++  pad.naxes = SDL_GAMEPAD_AXIS_COUNT;
++  pad.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
++  pad.SendEffect = record_virtual_triggers;
++  trigger_sink a = {0}, b = {0};
++  pad.userdata = &a;
++  SDL_JoystickID first = SDL_AttachVirtualJoystick(&pad);
++  pad.userdata = &b;
++  SDL_JoystickID second = SDL_AttachVirtualJoystick(&pad);
++  if (!first || !second || !nx_input_settle(3000)) return 40;
++  if (nx_input_begin_trigger_preview(first, 0) || nx_input_begin_trigger_preview(first, 4)) return 41;
++
++  uint64_t old = nx_input_begin_trigger_preview(first, 1);
++  if (!old || a.left != 1 || a.right != 1 || a.reduction != 0) return 42;
++  uint64_t active = nx_input_begin_trigger_preview(first, 2);
++  uint64_t other = nx_input_begin_trigger_preview(second, 3);
++  if (!active || !other || old == active || a.reduction != 0x60 || b.reduction != 0x90) return 43;
++  int writes = a.writes;
++  if (!nx_input_end_trigger_preview(first, old) || !nx_input_end_trigger_preview(first, other) ||
++      a.writes != writes) return 44;
++  a.reject = true;
++  if (nx_input_end_trigger_preview(first, active)) return 45;
++  a.reject = false;
++  if (!nx_input_end_trigger_preview(first, active) || a.left != 5 || a.right != 5) return 46;
++  a.reject = true;
++  if (nx_input_begin_trigger_preview(first, 3)) return 47;
++  a.reject = false;
++
++  active = nx_input_begin_trigger_preview(first, 2);
++  const uint8_t game[22] = {[0] = 0x21, [11] = 0x25};
++  if (!active || !nx_input_triggers(first, game, 1, 1) || !nx_input_settle(1000) ||
++      a.left != 0x21 || a.right != 0x25) return 48;
++  writes = a.writes;
++  if (!nx_input_end_trigger_preview(first, active) || a.writes != writes) return 49;
++  nx_input_reset_feedback(second);
++  if (!nx_input_settle(1000) || b.left != 5 || b.right != 5) return 50;
++  writes = b.writes;
++  if (!nx_input_end_trigger_preview(second, other) || b.writes != writes) return 51;
++  other = nx_input_begin_trigger_preview(second, 3);
++  SDL_DetachVirtualJoystick(first);
++  SDL_DetachVirtualJoystick(second);
++  if (!other || !nx_input_settle(1000) || !nx_input_end_trigger_preview(second, other)) return 52;
++  return 0;
++}
++
+ int main(void) {
+   if (!nx_input_init() || !nx_input_settle(5000)) {
+     return 1;
+@@ -205,6 +272,8 @@ int main(void) {
+   for (int index = 0; index < count; index++) {
+     removed |= events[index].instance == id && events[index].kind == 3;
+   }
++  int preview_result = test_trigger_preview();
++  if (preview_result) return preview_result;
+   nx_input_quit();
+   SDL_Quit();
+   if (edges != 2 || !removed) {
+@@ -214,6 +283,6 @@ int main(void) {
+       "PASS: SDL3 virtual input on the input thread, motion sensors, touchpad "
+       "fingers, light bar and "
+       "player LED and unsupported "
+-      "feedback rejection");
++      "feedback rejection, adaptive trigger preview ownership and release");
+   return 0;
+ }
+diff --git a/Tests/Native/NativeCoreTests/mfi-triggers.m b/Tests/Native/NativeCoreTests/mfi-triggers.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae9e87cf8f8aadd41a8a5f9060ff78bae04deebc
+--- /dev/null
++++ b/Tests/Native/NativeCoreTests/mfi-triggers.m
+@@ -0,0 +1,190 @@
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++#import "ChiakiMFITriggers.h"
++
++@interface RecordedTrigger : NSObject
++@property(nonatomic) GCDualSenseAdaptiveTriggerMode mode;
++@property(nonatomic) GCDualSenseAdaptiveTriggerStatus status;
++@property(nonatomic) GCDualSenseAdaptiveTriggerPositionalResistiveStrengths strengths;
++@property(nonatomic) GCDualSenseAdaptiveTriggerPositionalAmplitudes amplitudes;
++@property(nonatomic) float start;
++@property(nonatomic) float end;
++@property(nonatomic) float force;
++@property(nonatomic) float frequency;
++@property(nonatomic) NSUInteger calls;
++@end
++
++@implementation RecordedTrigger
++- (void)setModeOff {
++  self.mode = GCDualSenseAdaptiveTriggerModeOff;
++  self.calls++;
++}
++- (void)setModeFeedbackWithStartPosition:(float)start resistiveStrength:(float)force {
++  self.mode = GCDualSenseAdaptiveTriggerModeFeedback;
++  self.start = start;
++  self.force = force;
++  self.calls++;
++}
++- (void)setModeVibrationWithStartPosition:(float)start
++                                amplitude:(float)force
++                                frequency:(float)frequency {
++  self.mode = GCDualSenseAdaptiveTriggerModeVibration;
++  self.start = start;
++  self.force = force;
++  self.frequency = frequency;
++  self.calls++;
++}
++- (void)setModeFeedbackWithResistiveStrengths:
++    (GCDualSenseAdaptiveTriggerPositionalResistiveStrengths)strengths {
++  self.mode = GCDualSenseAdaptiveTriggerModeFeedback;
++  self.strengths = strengths;
++  self.calls++;
++}
++- (void)setModeWeaponWithStartPosition:(float)start
++                           endPosition:(float)end
++                     resistiveStrength:(float)force {
++  self.mode = GCDualSenseAdaptiveTriggerModeWeapon;
++  self.start = start;
++  self.end = end;
++  self.force = force;
++  self.calls++;
++}
++- (void)setModeVibrationWithAmplitudes:(GCDualSenseAdaptiveTriggerPositionalAmplitudes)amplitudes
++                             frequency:(float)frequency {
++  self.mode = GCDualSenseAdaptiveTriggerModeVibration;
++  self.amplitudes = amplitudes;
++  self.frequency = frequency;
++  self.calls++;
++}
++@end
++
++#define CHECK(condition)                                                  \
++  do {                                                                    \
++    if (!(condition)) {                                                   \
++      fprintf(stderr, "MFi trigger check failed at line %d\n", __LINE__); \
++      return 1;                                                           \
++    }                                                                     \
++  } while (0)
++
++static bool near(float actual, float expected) { return fabsf(actual - expected) < 1e-5f; }
++
++int test_mfi_triggers(void) {
++  @autoreleasepool {
++    RecordedTrigger *left = [RecordedTrigger new], *right = [RecordedTrigger new];
++    GCDualSenseAdaptiveTrigger *l2 = (id)left, *r2 = (id)right;
++    uint8_t report[47] = {0x0c, 0x40};
++    // A PS5 Remote Play capture, in the output report's R2 then L2 order.
++    const uint8_t leftEffect[11] = {0x21, 192, 3, 0, 0, 36, 0, 0, 0, 0, 0};
++    const uint8_t rightEffect[11] = {0x21, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++    memcpy(report + 10, rightEffect, sizeof rightEffect);
++    memcpy(report + 21, leftEffect, sizeof leftEffect);
++    CHECK(ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2));
++    CHECK(left.mode == GCDualSenseAdaptiveTriggerModeFeedback && right.mode == left.mode);
++    for (unsigned i = 0; i < 10; ++i) {
++      float leftStrength = i == 6 || i == 7 ? 0.25f : i >= 8 ? 0.125f : 0.0f;
++      CHECK(near(left.strengths.values[i], leftStrength));
++      CHECK(near(right.strengths.values[i], i == 7 ? 0.125f : 0.0f));
++    }
++
++    memset(report + 10, 0, 22);
++    report[10] = 0x25;
++    report[11] = 0x04;
++    report[12] = 0x01;  // start 2, end 8
++    report[13] = 7;
++    report[21] = 0x26;
++    report[23] = 2;     // last zone
++    report[27] = 0x38;  // packed 7 at bit 27
++    report[30] = 128;
++    report[36] = 0x62;
++    CHECK(ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2));
++    CHECK(right.mode == GCDualSenseAdaptiveTriggerModeWeapon && near(right.force, 0.5f));
++    CHECK(near(right.start, 2.0f / 9) && near(right.end, 8.0f / 9));
++    CHECK(left.mode == GCDualSenseAdaptiveTriggerModeVibration &&
++          near(left.amplitudes.values[9], 0.5f));
++    CHECK(near(left.amplitudes.values[8], 0) && near(left.frequency, 128.0f / 255));
++    report[36] = 0x93;
++    CHECK(ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2) && near(right.force, 0.33f));
++
++    report[10] = 0xfe;
++    CHECK(!ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2));
++    CHECK(right.mode == GCDualSenseAdaptiveTriggerModeOff &&
++          left.mode == GCDualSenseAdaptiveTriggerModeVibration);
++    report[10] = 0x25;
++    report[11] = 0x07;  // more than two endpoints
++    CHECK(!ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2) &&
++          right.mode == GCDualSenseAdaptiveTriggerModeOff);
++    report[10] = report[21] = 0x05;
++    memset(report + 11, 0, 10);
++    memset(report + 22, 0, 10);
++    CHECK(ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2));
++    CHECK(right.mode == GCDualSenseAdaptiveTriggerModeOff && left.mode == right.mode);
++    memcpy(report + 21, leftEffect, sizeof leftEffect);
++    report[36] = 0xf0;
++    CHECK(ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2) &&
++          left.mode == GCDualSenseAdaptiveTriggerModeOff);
++
++    NSUInteger calls = left.calls + right.calls;
++    CHECK(!ChiakiMFIApplyTriggerReport(report, 46, l2, r2));
++    report[0] = 0x03;  // ordinary motor rumble
++    CHECK(!ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2));
++    report[0] = 0x0c;
++    report[38] = 1;  // unrelated enable field
++    CHECK(!ChiakiMFIApplyTriggerReport(report, sizeof report, l2, r2));
++    CHECK(left.calls + right.calls == calls);
++    const uint8_t feedback[11] = {0x01, 0x55, 0xdc};
++    CHECK(ChiakiMFISetTrigger(l2, feedback, 1));
++    CHECK(left.mode == GCDualSenseAdaptiveTriggerModeFeedback && near(left.start, 0x55 / 255.0f) &&
++          near(left.force, 0xdc / 255.0f));
++    const uint8_t soft[11] = {0x01, 0, 0};
++    CHECK(ChiakiMFISetTrigger(l2, soft, 1) && near(left.force, 1.0f / 8));
++    const uint8_t section[11] = {0x02, 0x70, 0xa0, 0x64};
++    CHECK(ChiakiMFISetTrigger(r2, section, 0.5));
++    CHECK(right.mode == GCDualSenseAdaptiveTriggerModeWeapon && near(right.start, 0x70 / 255.0f) &&
++          near(right.end, 0xa0 / 255.0f) && near(right.force, 0.5f * 0x64 / 255));
++    const uint8_t reversed[11] = {0x02, 0x70, 0x20, 0xee};
++    CHECK(!ChiakiMFISetTrigger(r2, reversed, 1) && right.mode == GCDualSenseAdaptiveTriggerModeOff);
++    uint8_t pulse[11] = {0x06, 0x0c, 0xc8, 0x20};
++    CHECK(ChiakiMFISetTrigger(r2, pulse, 1));
++    CHECK(right.mode == GCDualSenseAdaptiveTriggerModeVibration && near(right.start, 32.0f / 255) &&
++          near(right.force, 200.0f / 255) && near(right.frequency, 12.0f / 255));
++    pulse[1] = 0;
++    CHECK(ChiakiMFISetTrigger(r2, pulse, 1) && right.mode == GCDualSenseAdaptiveTriggerModeOff);
++    pulse[6] = 1;
++    CHECK(!ChiakiMFISetTrigger(r2, pulse, 1) && right.mode == GCDualSenseAdaptiveTriggerModeOff);
++    // A slope is encoded as ten discrete forces in mode 0x21. These zones carry
++    // strengths 1, 3, 5 and 7 in positions 2..5, without needing a guessed mode.
++    const uint8_t slope[11] = {0x21, 0x3c, 0, 0, 0x44, 0x03};
++    CHECK(ChiakiMFISetTrigger(l2, slope, 1));
++    for (unsigned zone = 0; zone < 10; ++zone) {
++      float expected = (zone >= 2 && zone <= 5) ? (1.0f + 2.0f * (zone - 2)) / 8 : 0;
++      CHECK(near(left.strengths.values[zone], expected));
++    }
++    struct {
++      GCDualSenseAdaptiveTriggerMode mode;
++      GCDualSenseAdaptiveTriggerStatus status;
++      uint8_t expected;
++    } states[] = {
++        {GCDualSenseAdaptiveTriggerModeOff, GCDualSenseAdaptiveTriggerStatusUnknown, 0},
++        {GCDualSenseAdaptiveTriggerModeFeedback, GCDualSenseAdaptiveTriggerStatusFeedbackNoLoad, 1},
++        {GCDualSenseAdaptiveTriggerModeFeedback,
++         GCDualSenseAdaptiveTriggerStatusFeedbackLoadApplied, 2},
++        {GCDualSenseAdaptiveTriggerModeWeapon, GCDualSenseAdaptiveTriggerStatusWeaponReady, 3},
++        {GCDualSenseAdaptiveTriggerModeWeapon, GCDualSenseAdaptiveTriggerStatusWeaponFiring, 4},
++        {GCDualSenseAdaptiveTriggerModeWeapon, GCDualSenseAdaptiveTriggerStatusWeaponFired, 5},
++        {GCDualSenseAdaptiveTriggerModeVibration,
++         GCDualSenseAdaptiveTriggerStatusVibrationNotVibrating, 6},
++        {GCDualSenseAdaptiveTriggerModeVibration,
++         GCDualSenseAdaptiveTriggerStatusVibrationIsVibrating, 7},
++        {GCDualSenseAdaptiveTriggerModeFeedback, GCDualSenseAdaptiveTriggerStatusUnknown, 0xff},
++        {GCDualSenseAdaptiveTriggerModeVibration, GCDualSenseAdaptiveTriggerStatusWeaponFired,
++         0xff},
++    };
++    for (unsigned i = 0; i < sizeof states / sizeof states[0]; ++i) {
++      left.mode = states[i].mode;
++      left.status = states[i].status;
++      CHECK(ChiakiMFITriggerState(l2) == states[i].expected);
++    }
++    return 0;
++  }
++}
+diff --git a/lib/SDL.cmake b/lib/SDL.cmake
+index 166a3aa73b46dcadc75c4d118d50fb8c0500393f..48ac7d5c5e912de1b49a3440b5cb8018c0baf531 100644
+--- a/lib/SDL.cmake
++++ b/lib/SDL.cmake
+@@ -27,6 +27,16 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -DSDL_SOURCE=${sdl3_SOURCE_DIR}
+ execute_process(COMMAND "${CMAKE_COMMAND}" -DSDL_SOURCE=${sdl3_SOURCE_DIR}
+     -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/patches/sdl3-dualsense-trigger-state.patch
+     -P "${CMAKE_CURRENT_LIST_DIR}/patches/ApplySDL.cmake" COMMAND_ERROR_IS_FATAL ANY)
++if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
++    target_include_directories(SDL3-shared PRIVATE "${CMAKE_CURRENT_LIST_DIR}/patches")
++    foreach(patch IN ITEMS sdl3-mfi-dualsense-triggers sdl3-mfi-dualsense-input)
++        set(patch_file "${CMAKE_CURRENT_LIST_DIR}/patches/${patch}.patch")
++        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch_file}")
++        execute_process(COMMAND "${CMAKE_COMMAND}" -DSDL_SOURCE=${sdl3_SOURCE_DIR}
++            -DPATCH_FILE=${patch_file} -P "${CMAKE_CURRENT_LIST_DIR}/patches/ApplySDL.cmake"
++            COMMAND_ERROR_IS_FATAL ANY)
++    endforeach()
++endif()
+ add_library(ChiakiInput SHARED bridge/input.cpp bridge/input_commands.cpp bridge/dualsense.cpp bridge/switch_rumble.cpp)
+ target_link_libraries(ChiakiInput PRIVATE SDL3::SDL3 "-framework CoreFoundation")
+ target_compile_features(ChiakiInput PRIVATE cxx_std_20)
+@@ -40,7 +50,11 @@ target_include_directories(chiaki-input-test PRIVATE bridge)
+ target_link_libraries(chiaki-input-test PRIVATE SDL3::SDL3 "-framework CoreFoundation")
+ target_compile_features(chiaki-input-test PRIVATE cxx_std_20)
+ add_test(NAME chiaki-input-test COMMAND chiaki-input-test)
+-add_executable(chiaki-dualsense-test ../Tests/Native/NativeCoreTests/dualsense.cpp bridge/dualsense.cpp)
++add_executable(chiaki-dualsense-test ../Tests/Native/NativeCoreTests/dualsense.cpp bridge/dualsense.cpp
++    ../Tests/Native/NativeCoreTests/mfi-triggers.m)
++target_include_directories(chiaki-dualsense-test PRIVATE patches)
++target_compile_options(chiaki-dualsense-test PRIVATE $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
++target_link_libraries(chiaki-dualsense-test PRIVATE "-framework Foundation" "-framework GameController")
+ target_include_directories(chiaki-dualsense-test PRIVATE bridge)
+ target_compile_features(chiaki-dualsense-test PRIVATE cxx_std_20)
+ add_test(NAME chiaki-dualsense-test COMMAND chiaki-dualsense-test)
+diff --git a/lib/bridge/feedback_path.cpp b/lib/bridge/feedback_path.cpp
+index 993ad22092c8359a0b262b122b1c243fd865d98d..e986d81e58cb5dd196d35281ca6b59731a1c0fb6 100644
+--- a/lib/bridge/feedback_path.cpp
++++ b/lib/bridge/feedback_path.cpp
+@@ -41,6 +41,9 @@ auto FeedbackPath::aged_now() const -> FeedbackInbox::Clock::time_point {
+ void FeedbackPath::rumble(SeatNumber seat, std::uint8_t low,
+                           std::uint8_t high) {
+   ++rumbles_;
++  if (low != 0 || high != 0) {
++    ++active_rumbles_;
++  }
+   listener_.on_rumble(seat, low, high);
+ }
+ 
+@@ -165,6 +168,7 @@ auto FeedbackPath::intensities() const -> FeedbackIntensities {
+ auto FeedbackPath::statistics() const -> FeedbackStatistics {
+   const auto held = inbox_.statistics();
+   return {.rumbles = rumbles_,
++          .active_rumbles = active_rumbles_,
+           .callbacks = frame_calls_ + held.haptic_packets,
+           .bytes = frame_bytes_ + held.haptic_bytes,
+           .malformed = frame_malformed_ + held.haptic_malformed,
+diff --git a/lib/bridge/feedback_path.hpp b/lib/bridge/feedback_path.hpp
+index 5035214686f18680fba83ad9bc0ebdd9de6bab07..6d22357aa4f14e741c58e829014a21f16f26ae5f 100644
+--- a/lib/bridge/feedback_path.hpp
++++ b/lib/bridge/feedback_path.hpp
+@@ -57,6 +57,7 @@ class FeedbackPath {
+   Inbox inbox_;
+   std::atomic<HapticDelivery> delivery_{HapticDelivery::polled};
+   std::atomic<std::uint64_t> rumbles_{};
++  std::atomic<std::uint64_t> active_rumbles_{};
+   std::atomic<std::uint64_t> frame_calls_{};
+   std::atomic<std::uint64_t> frame_bytes_{};
+   std::atomic<std::uint64_t> frame_malformed_{};
+diff --git a/lib/bridge/include/chiaki_bridge/stream.hpp b/lib/bridge/include/chiaki_bridge/stream.hpp
+index 9aeabc44574de71b2b07935048156b1a5dff178d..0942618067968deadfc24f4ea89dfe1e5e12bf74 100644
+--- a/lib/bridge/include/chiaki_bridge/stream.hpp
++++ b/lib/bridge/include/chiaki_bridge/stream.hpp
+@@ -52,6 +52,7 @@ enum class KeyboardChange : std::uint8_t {
+ 
+ struct FeedbackStatistics {
+   std::uint64_t rumbles{};
++  std::uint64_t active_rumbles{};
+   std::uint64_t callbacks{};
+   std::uint64_t bytes{};
+   std::uint64_t malformed{};
+diff --git a/lib/bridge/input.cpp b/lib/bridge/input.cpp
+index 71bc6db389658259d898a9a7b2d11b132c2947d7..27a6f992ca4c0c789063fde811e21a9ec8ffca1a 100644
+--- a/lib/bridge/input.cpp
++++ b/lib/bridge/input.cpp
+@@ -13,6 +13,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <mutex>
++#include <limits>
+ #include <optional>
+ #include <span>
+ #include <system_error>
+@@ -25,6 +26,33 @@
+ 
+ namespace chiaki_bridge {
+ 
++namespace {
++constexpr char preview_owner[] = "chiaki.triggerPreview.owner";
++
++class JoystickLock {
++ public:
++  JoystickLock() { SDL_LockJoysticks(); }
++  ~JoystickLock() { SDL_UnlockJoysticks(); }
++  JoystickLock(const JoystickLock&) = delete;
++  JoystickLock& operator=(const JoystickLock&) = delete;
++};
++
++bool write_triggers(SDL_Gamepad* gamepad, DualSenseReport::Triggers effects,
++                    uint8_t trigger_intensity, uint8_t haptic_intensity) {
++  std::array<uint8_t, DualSenseReport::effect_size> packet{};
++  DualSenseReport::triggers(effects, packet);
++  packet[1] = 0x40;
++  packet[36] = DualSenseReport::power_reduction(trigger_intensity, haptic_intensity);
++  return SDL_SendGamepadEffect(gamepad, packet.data(), packet.size());
++}
++
++bool release_triggers(SDL_Gamepad* gamepad) {
++  std::array<uint8_t, DualSenseReport::trigger_size> effects{};
++  effects[0] = effects[11] = 0x05;
++  return write_triggers(gamepad, effects, 1, 1);
++}
++}  // namespace
++
+ class InputThread {
+  public:
+   struct Traits {
+@@ -36,6 +64,7 @@ class InputThread {
+     bool waveform{};
+     bool triggers{};
+     bool hd_rumble{};
++    bool raw_dualsense_outputs{};
+   };
+ 
+   static auto shared() -> InputThread&;
+@@ -50,6 +79,8 @@ class InputThread {
+   auto start() -> bool;
+   void stop();
+   auto settle(std::chrono::milliseconds timeout) -> bool;
++  static uint64_t begin_trigger_preview(uint32_t instance, uint8_t strength);
++  static bool end_trigger_preview(uint32_t instance, uint64_t owner);
+   void listen(nx_input_listener listener, void* context);
+   auto devices(std::span<nx_input_device> output) -> int;
+   auto events(std::span<nx_input_event> output) -> int;
+@@ -144,6 +175,7 @@ class InputThread {
+   void mark_touched(std::uint32_t instance);
+   void refresh_touched();
+   void record_player(std::uint32_t instance, int player);
++  void update_battery(const SDL_JoyBatteryEvent& event);
+   void recount_dualsense();
+   void publish(const nx_input_event& event);
+   void deliver_batch();
+@@ -214,6 +246,11 @@ InputThread::~InputThread() {
+ }
+ 
+ void InputThread::silence(SDL_Gamepad* gamepad) {
++  const JoystickLock lock;
++  const auto properties = SDL_GetGamepadProperties(gamepad);
++  if (SDL_GetNumberProperty(properties, preview_owner, 0) && release_triggers(gamepad)) {
++    SDL_ClearProperty(properties, preview_owner);
++  }
+   SDL_RumbleGamepad(gamepad, 1, 1, 0);
+   SDL_RumbleGamepadTriggers(gamepad, 1, 1, 0);
+   SDL_RumbleGamepad(gamepad, 0, 0, 0);
+@@ -318,6 +355,13 @@ auto InputThread::family_of(SDL_GamepadType type) -> int {
+   }
+ }
+ 
++static void set_battery(nx_input_device& device, SDL_PowerState state, int percent) {
++  const bool reported = state == SDL_POWERSTATE_ON_BATTERY ||
++                        state == SDL_POWERSTATE_CHARGING || state == SDL_POWERSTATE_CHARGED;
++  device.battery_percent = reported && percent >= 0 && percent <= 100 ? percent : -1;
++  device.charging = state == SDL_POWERSTATE_CHARGING;
++}
++
+ auto InputThread::describe(SDL_JoystickID id, SDL_Gamepad* gamepad) -> Entry {
+   static constexpr std::array<std::uint8_t, 8> probe{'C', 'N', 'H', '1',
+                                                      0,   0,   0,   0};
+@@ -329,11 +373,17 @@ auto InputThread::describe(SDL_JoystickID id, SDL_Gamepad* gamepad) -> Entry {
+   device.connection = SDL_GetGamepadConnectionState(gamepad);
+   const SDL_GamepadType type = SDL_GetGamepadType(gamepad);
+   device.family = family_of(type);
+-  device.triggers = is_dualsense(device.vendor, device.product);
++  int percent = -1;
++  const SDL_PowerState power = SDL_GetGamepadPowerInfo(gamepad, &percent);
++  set_battery(device, power, percent);
++  const SDL_PropertiesID properties = SDL_GetGamepadProperties(gamepad);
++  const bool mfi = SDL_HasProperty(properties, "chiaki.mfi.controller");
++  const bool dualsense = is_dualsense(device.vendor, device.product);
++  device.triggers = mfi ? SDL_GetBooleanProperty(properties, "chiaki.mfi.adaptiveTriggers", false)
++                        : dualsense;
+   device.waveform = device.triggers &&
+                     device.connection == SDL_JOYSTICK_CONNECTION_WIRELESS &&
+                     SDL_SendGamepadEffect(gamepad, probe.data(), probe.size());
+-  const SDL_PropertiesID properties = SDL_GetGamepadProperties(gamepad);
+   device.rumble = SDL_GetBooleanProperty(
+       properties, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+   device.hd_rumble =
+@@ -358,7 +408,8 @@ auto InputThread::describe(SDL_JoystickID id, SDL_Gamepad* gamepad) -> Entry {
+                         .motion = device.gyro || device.accel,
+                         .waveform = device.waveform,
+                         .triggers = device.triggers,
+-                        .hd_rumble = device.hd_rumble};
++                        .hd_rumble = device.hd_rumble,
++                        .raw_dualsense_outputs = dualsense && !mfi};
+   if (device.touchpad) {
+     entry.finger_count = read_fingers(id, gamepad, entry.fingers);
+   }
+@@ -407,12 +458,59 @@ auto InputThread::set_sensor(SDL_Gamepad* gamepad, SDL_SensorType sensor,
+ void InputThread::perform_triggers(
+     SDL_Gamepad* gamepad, std::span<const std::uint8_t, trigger_size> effects,
+     std::uint8_t trigger_intensity, std::uint8_t haptic_intensity) {
+-  std::array<std::uint8_t, effect_size> packet{};
+-  DualSenseReport::triggers(effects, packet);
+-  packet[1] = 0x40;
+-  packet[36] =
+-      DualSenseReport::power_reduction(trigger_intensity, haptic_intensity);
+-  SDL_SendGamepadEffect(gamepad, packet.data(), packet.size());
++  const JoystickLock lock;
++  const auto properties = SDL_GetGamepadProperties(gamepad);
++  const bool accepted = write_triggers(gamepad, effects, trigger_intensity, haptic_intensity);
++  // A delayed preview timer must never clear a newer game effect. If the writer failed,
++  // first try to release the previous preview; keep its token if the release also failed.
++  if (SDL_GetNumberProperty(properties, preview_owner, 0) &&
++      (accepted || release_triggers(gamepad))) {
++    SDL_ClearProperty(properties, preview_owner);
++  }
++}
++
++uint64_t InputThread::begin_trigger_preview(uint32_t instance, uint8_t strength) {
++  if (strength < 1 || strength > 3) return 0;
++  const JoystickLock lock;
++  auto* gamepad = SDL_GetGamepadFromID(instance);
++  if (!gamepad || !SDL_GamepadConnected(gamepad)) return 0;
++  const auto properties = SDL_GetGamepadProperties(gamepad);
++  const bool capable = SDL_HasProperty(properties, "chiaki.mfi.controller")
++                           ? SDL_GetBooleanProperty(properties, "chiaki.mfi.adaptiveTriggers", false)
++                           : is_dualsense(gamepad);
++  if (!capable) return 0;
++
++  // The joystick lock serializes allocation and effect writes across all controllers.
++  static Sint64 next_owner = 0;
++  next_owner = next_owner == std::numeric_limits<Sint64>::max() ? 1 : next_owner + 1;
++  const Sint64 previous = SDL_GetNumberProperty(properties, preview_owner, 0);
++  if (!SDL_SetNumberProperty(properties, preview_owner, next_owner)) return 0;
++  std::array<uint8_t, DualSenseReport::trigger_size> effects{};
++  for (size_t offset : {0U, 11U}) {
++    effects[offset] = 0x01;
++    effects[offset + 1] = 80;  // Resistance starts around a third of the trigger travel.
++    effects[offset + 2] = 96;  // A gentle 38% ceiling before applying the user's strength.
++  }
++  if (!write_triggers(gamepad, effects, strength, 1)) {
++    if (!release_triggers(gamepad) && previous != 0) {
++      SDL_SetNumberProperty(properties, preview_owner, previous);
++    } else {
++      SDL_ClearProperty(properties, preview_owner);
++    }
++    return 0;
++  }
++  return static_cast<uint64_t>(next_owner);
++}
++
++bool InputThread::end_trigger_preview(uint32_t instance, uint64_t owner) {
++  const JoystickLock lock;
++  auto* gamepad = SDL_GetGamepadFromID(instance);
++  if (!owner || !gamepad || !SDL_GamepadConnected(gamepad)) return true;
++  const auto properties = SDL_GetGamepadProperties(gamepad);
++  if (static_cast<uint64_t>(SDL_GetNumberProperty(properties, preview_owner, 0)) != owner) return true;
++  if (!release_triggers(gamepad)) return false;
++  SDL_ClearProperty(properties, preview_owner);
++  return true;
+ }
+ 
+ void InputThread::perform_dualsense_rumble(SDL_Gamepad* gamepad,
+@@ -420,6 +518,11 @@ void InputThread::perform_dualsense_rumble(SDL_Gamepad* gamepad,
+                                            std::uint8_t right,
+                                            std::uint8_t trigger_intensity,
+                                            std::uint8_t haptic_intensity) {
++#if TARGET_OS_IOS
++  (void)trigger_intensity;
++  (void)haptic_intensity;
++  SDL_RumbleGamepad(gamepad, left * 257U, right * 257U, (left || right) ? 600 : 0);
++#else
+   const Uint16 firmware = SDL_GetGamepadFirmwareVersion(gamepad);
+   const bool enhanced =
+       SDL_GetGamepadProduct(gamepad) == dualsense_edge_product ||
+@@ -430,6 +533,7 @@ void InputThread::perform_dualsense_rumble(SDL_Gamepad* gamepad,
+       DualSenseReport::power_reduction(trigger_intensity, haptic_intensity),
+       packet);
+   SDL_SendGamepadEffect(gamepad, packet.data(), packet.size());
++#endif
+ }
+ 
+ void InputThread::perform_light(SDL_Gamepad* gamepad, std::uint32_t rgb) {
+@@ -737,6 +841,9 @@ void InputThread::handle(const SDL_Event& event) {
+       remove_pad(event.gdevice.which);
+       break;
+     }
++    case SDL_EVENT_JOYSTICK_BATTERY_UPDATED:
++      update_battery(event.jbattery);
++      break;
+     case SDL_EVENT_GAMEPAD_REMAPPED:
+       add_pad(event.gdevice.which);
+       break;
+@@ -856,6 +963,16 @@ void InputThread::refresh_touched() {
+   }
+ }
+ 
++void InputThread::update_battery(const SDL_JoyBatteryEvent& event) {
++  const std::lock_guard lock(snapshot_mutex_);
++  for (auto& entry : std::span{snapshot_}.first(snapshot_count_)) {
++    if (entry.device.instance == event.which) {
++      set_battery(entry.device, event.state, event.percent);
++      return;
++    }
++  }
++}
++
+ void InputThread::record_player(std::uint32_t instance, int player) {
+   const std::lock_guard lock(snapshot_mutex_);
+   for (auto& entry : std::span{snapshot_}.first(snapshot_count_)) {
+@@ -1138,8 +1255,33 @@ bool nx_input_motion(uint32_t instance, bool enabled) {
+   return chiaki_bridge::InputThread::shared().enqueue(command);
+ }
+ 
++void* nx_input_copy_mfi_controller(uint32_t instance) {
++#if TARGET_OS_IOS
++  SDL_LockJoysticks();
++  SDL_Joystick* joystick = SDL_GetJoystickFromID(instance);
++  void* controller = joystick ? SDL_GetPointerProperty(
++      SDL_GetJoystickProperties(joystick), "chiaki.mfi.controller", nullptr) : nullptr;
++  if (controller) {
++    CFRetain(controller);
++  }
++  SDL_UnlockJoysticks();
++  return controller;
++#else
++  (void)instance;
++  return nullptr;
++#endif
++}
++
+ bool nx_input_rumble(uint32_t instance, uint16_t low, uint16_t high,
+                      uint32_t duration) {
++#if TARGET_OS_IOS
++  // Serialize against disconnection. Report the driver's actual outcome to the UI.
++  SDL_LockJoysticks();
++  SDL_Gamepad* pad = SDL_GetGamepadFromID(instance);
++  bool accepted = pad && SDL_RumbleGamepad(pad, low, high, (low || high) ? duration : 0);
++  SDL_UnlockJoysticks();
++  return accepted;
++#else
+   const auto traits = chiaki_bridge::InputThread::shared().traits(instance);
+   if (!traits || !traits->rumble) {
+     return false;
+@@ -1150,6 +1292,7 @@ bool nx_input_rumble(uint32_t instance, uint16_t low, uint16_t high,
+   command.value.rumble.high = high;
+   command.value.rumble.duration = duration;
+   return chiaki_bridge::InputThread::shared().enqueue(command);
++#endif
+ }
+ 
+ bool nx_input_waveform_mode(uint32_t instance, bool enabled) {
+@@ -1173,6 +1316,14 @@ bool nx_input_waveform(uint32_t instance, const uint8_t* pcm, int size,
+       instance, std::span{pcm, static_cast<std::size_t>(size)}, gain);
+ }
+ 
++uint64_t nx_input_begin_trigger_preview(uint32_t instance, uint8_t trigger_intensity) {
++  return chiaki_bridge::InputThread::begin_trigger_preview(instance, trigger_intensity);
++}
++
++bool nx_input_end_trigger_preview(uint32_t instance, uint64_t preview_id) {
++  return chiaki_bridge::InputThread::end_trigger_preview(instance, preview_id);
++}
++
+ bool nx_input_triggers(uint32_t instance, const uint8_t effects[22],
+                        uint8_t trigger_intensity, uint8_t haptic_intensity) {
+   if (effects == nullptr) {
+@@ -1224,7 +1375,7 @@ bool nx_input_switch_rumble(uint32_t instance, const float amplitude[2]) {
+ 
+ bool nx_input_mic_light(uint32_t instance, bool lit) {
+   const auto traits = chiaki_bridge::InputThread::shared().traits(instance);
+-  if (!traits || !traits->triggers) {
++  if (!traits || !traits->raw_dualsense_outputs) {
+     return false;
+   }
+   auto command = chiaki_bridge::InputThread::make_command(
+@@ -1235,7 +1386,7 @@ bool nx_input_mic_light(uint32_t instance, bool lit) {
+ 
+ bool nx_input_dualsense_speaker(uint32_t instance, bool enabled) {
+   const auto traits = chiaki_bridge::InputThread::shared().traits(instance);
+-  if (!traits || !traits->triggers) {
++  if (!traits || !traits->raw_dualsense_outputs) {
+     return false;
+   }
+   auto command = chiaki_bridge::InputThread::make_command(
+diff --git a/lib/bridge/input.h b/lib/bridge/input.h
+index de1876a9a271a57ca5640fe0c3551cec8c1c536e..db235b3727cd54dad481824b5ef831780e3a8b62 100644
+--- a/lib/bridge/input.h
++++ b/lib/bridge/input.h
+@@ -18,6 +18,8 @@ typedef struct {
+   int family;
+   bool rumble, rgb, gyro, accel, touchpad, waveform, triggers, hd_rumble;
+   char name[128], serial[128], guid[64];
++  int battery_percent;  /* -1 when unknown */
++  bool charging;
+ } nx_input_device;
+ enum {
+   NX_INPUT_EVENT_BUTTON = 1,
+@@ -44,6 +46,8 @@ typedef void (*nx_input_listener)(const nx_input_event* events, int count,
+                                   void* context);
+ void nx_input_set_listener(nx_input_listener listener, void* context);
+ int nx_input_devices(nx_input_device* devices, int capacity);
++// Returns the retained GCController for this open MFi device, or NULL.
++void* nx_input_copy_mfi_controller(uint32_t instance);
+ int nx_input_events(nx_input_event* events, int capacity);
+ int nx_input_touch_fingers(uint32_t instance, nx_input_event* events,
+                            int capacity);
+@@ -53,6 +57,10 @@ bool nx_input_rumble(uint32_t instance, uint16_t low, uint16_t high,
+ bool nx_input_waveform_mode(uint32_t instance, bool enabled);
+ bool nx_input_waveform(uint32_t instance, const uint8_t* pcm, int size,
+                        float gain);
++// Begin a bounded UI preview on the selected gamepad. Zero means the write failed.
++uint64_t nx_input_begin_trigger_preview(uint32_t instance, uint8_t trigger_intensity);
++// Release only this preview. A replaced preview or disconnected gamepad is already finished.
++bool nx_input_end_trigger_preview(uint32_t instance, uint64_t preview_id);
+ bool nx_input_triggers(uint32_t instance, const uint8_t effects[22],
+                        uint8_t trigger_intensity, uint8_t haptic_intensity);
+ bool nx_input_dualsense_rumble(uint32_t instance, uint8_t left, uint8_t right,
+diff --git a/lib/patches/ApplySDL.cmake b/lib/patches/ApplySDL.cmake
+index 0fc78fb2ec7df9b0402ab76fcd5397951c2ec2db..e8bef1ee835cf78b6da273b713edb41502318f23 100644
+--- a/lib/patches/ApplySDL.cmake
++++ b/lib/patches/ApplySDL.cmake
+@@ -1,4 +1,9 @@
+ find_program(GIT_EXECUTABLE git REQUIRED)
++# An extracted FetchContent tree can be nested in the parent project's Git checkout.
++# In that case git apply otherwise exits successfully after skipping every path.
++get_filename_component(sdl_parent "${SDL_SOURCE}" DIRECTORY)
++file(REAL_PATH "${sdl_parent}" sdl_parent)
++set(ENV{GIT_CEILING_DIRECTORIES} "${sdl_parent}")
+ execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${PATCH_FILE}"
+     WORKING_DIRECTORY "${SDL_SOURCE}" RESULT_VARIABLE already_applied OUTPUT_QUIET ERROR_QUIET)
+ if(NOT already_applied EQUAL 0)
+diff --git a/lib/patches/ChiakiMFITriggers.h b/lib/patches/ChiakiMFITriggers.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e80ae26edd46a4a2b6f1ba1e5faa6bd1029af884
+--- /dev/null
++++ b/lib/patches/ChiakiMFITriggers.h
+@@ -0,0 +1,194 @@
++#ifndef CHIAKI_MFI_TRIGGERS_H
++#define CHIAKI_MFI_TRIGGERS_H
++
++#import <GameController/GameController.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++// Accept only the combined L2/R2 report built by InputThread::perform_triggers.
++static inline bool ChiakiMFIIsTriggerReport(const uint8_t *data, int size) {
++  if (!data || size != 47 || data[0] != 0x0c || data[1] != 0x40) {
++    return false;
++  }
++  for (int i = 2; i < size; ++i) {
++    if ((i < 10 || i > 31) && i != 36 && data[i] != 0) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// GameController's mode/status reflect a received controller update, independently
++// of the last command. Preserve an unrecognised phase instead of reporting "off".
++static inline uint8_t ChiakiMFITriggerState(GCDualSenseAdaptiveTrigger *trigger) {
++  switch (trigger.mode) {
++    case GCDualSenseAdaptiveTriggerModeOff:
++      return 0;
++    case GCDualSenseAdaptiveTriggerModeFeedback:
++      switch (trigger.status) {
++        case GCDualSenseAdaptiveTriggerStatusFeedbackNoLoad:
++          return 1;
++        case GCDualSenseAdaptiveTriggerStatusFeedbackLoadApplied:
++          return 2;
++        default:
++          return 0xff;
++      }
++    case GCDualSenseAdaptiveTriggerModeWeapon:
++      switch (trigger.status) {
++        case GCDualSenseAdaptiveTriggerStatusWeaponReady:
++          return 3;
++        case GCDualSenseAdaptiveTriggerStatusWeaponFiring:
++          return 4;
++        case GCDualSenseAdaptiveTriggerStatusWeaponFired:
++          return 5;
++        default:
++          return 0xff;
++      }
++    case GCDualSenseAdaptiveTriggerModeVibration:
++      switch (trigger.status) {
++        case GCDualSenseAdaptiveTriggerStatusVibrationNotVibrating:
++          return 6;
++        case GCDualSenseAdaptiveTriggerStatusVibrationIsVibrating:
++          return 7;
++        default:
++          return 0xff;
++      }
++    default:
++      return 0xff;
++  }
++}
++
++// Legacy modes use full-byte parameters. GameController exposes normalized
++// controls for these shapes, rather than a passthrough for their motor settings.
++static inline bool ChiakiMFILegacyTrigger(GCDualSenseAdaptiveTrigger *trigger,
++                                          const uint8_t *effect, float gain) {
++  const unsigned mode = effect[0];
++  const unsigned parameters = mode == 0x01 ? 2 : 3;
++  for (unsigned i = parameters + 1; i < 11; ++i) {
++    if (effect[i]) {
++      [trigger setModeOff];
++      return false;
++    }
++  }
++  if (gain == 0 || (mode == 0x06 && (effect[1] == 0 || effect[2] == 0))) {
++    [trigger setModeOff];
++    return true;
++  }
++  if (mode == 0x06) {
++    [trigger setModeVibrationWithStartPosition:effect[3] / 255.0f
++                                     amplitude:gain * effect[2] / 255.0f
++                                     frequency:effect[1] / 255.0f];
++    return true;
++  }
++  const float start = effect[1] / 255.0f;
++  if (mode == 0x01) {
++    // A zero-parameter legacy resistance report is used as a soft resistance
++    // preset. Keep the lowest positional strength, distinct from explicit off.
++    [trigger setModeFeedbackWithStartPosition:start
++                            resistiveStrength:gain * MAX(0.125f, effect[2] / 255.0f)];
++    return true;
++  }
++  if (effect[2] <= effect[1]) {
++    [trigger setModeOff];
++    return false;
++  }
++  [trigger setModeWeaponWithStartPosition:start
++                              endPosition:effect[2] / 255.0f
++                        resistiveStrength:gain * effect[3] / 255.0f];
++  return true;
++}
++
++// Independently decode the documented DualSense effect layout. The ten-zone
++// mask distinguishes an inactive zone from packed strength 0 (the first level).
++static inline bool ChiakiMFISetTrigger(GCDualSenseAdaptiveTrigger *trigger, const uint8_t *effect,
++                                       float gain) {
++  const unsigned mode = effect[0];
++  if (mode == 0x00 || mode == 0x05) {
++    [trigger setModeOff];
++    return true;
++  }
++  if (mode == 0x01 || mode == 0x02 || mode == 0x06) {
++    return ChiakiMFILegacyTrigger(trigger, effect, gain);
++  }
++  const unsigned mask = effect[1] | ((unsigned)effect[2] << 8);
++  if ((mask & ~0x3ffu) || (mode != 0x21 && mode != 0x25 && mode != 0x26)) {
++    [trigger setModeOff];
++    return false;
++  }
++  if (!mask || gain == 0 || (mode == 0x26 && effect[9] == 0)) {
++    [trigger setModeOff];
++    return true;
++  }
++  if (mode == 0x25) {
++    unsigned first = 0, last = 0, count = 0;
++    for (unsigned zone = 0; zone < 10; ++zone) {
++      if (mask & (1u << zone)) {
++        if (!count) {
++          first = zone;
++        }
++        last = zone;
++        ++count;
++      }
++    }
++    if (count != 2 || first < 2 || last > 8 || effect[3] > 7) {
++      [trigger setModeOff];
++      return false;
++    }
++    [trigger setModeWeaponWithStartPosition:first / 9.0f
++                                endPosition:last / 9.0f
++                          resistiveStrength:gain * (effect[3] + 1) / 8.0f];
++    return true;
++  }
++
++  const uint32_t levels = (uint32_t)effect[3] | ((uint32_t)effect[4] << 8) |
++                          ((uint32_t)effect[5] << 16) | ((uint32_t)effect[6] << 24);
++  GCDualSenseAdaptiveTriggerPositionalResistiveStrengths strengths = {0};
++  GCDualSenseAdaptiveTriggerPositionalAmplitudes amplitudes = {0};
++  for (unsigned zone = 0; zone < 10; ++zone) {
++    if (mask & (1u << zone)) {
++      const unsigned level = ((levels >> (3 * zone)) & 7u) + 1;
++      strengths.values[zone] = amplitudes.values[zone] = gain * level / 8.0f;
++    }
++  }
++  if (mode == 0x21) {
++    [trigger setModeFeedbackWithResistiveStrengths:strengths];
++  } else {
++    [trigger setModeVibrationWithAmplitudes:amplitudes frequency:effect[9] / 255.0f];
++  }
++  return true;
++}
++
++static inline bool ChiakiMFIApplyTriggerReport(const uint8_t *data, int size,
++                                               GCDualSenseAdaptiveTrigger *left,
++                                               GCDualSenseAdaptiveTrigger *right) {
++  if (!ChiakiMFIIsTriggerReport(data, size) || !left || !right) {
++    return false;
++  }
++  // Decode the four trigger settings emitted by DualSenseReport::power_reduction.
++  // GameController has no separate motor-power control. Use Chiaki's software
++  // strength levels on each active zone, independently of the rumble nibble.
++  float gain;
++  switch (data[36] >> 4) {
++    case 0:
++      gain = 1.0f;
++      break;
++    case 6:
++      gain = 0.5f;
++      break;
++    case 9:
++      gain = 0.33f;
++      break;
++    case 15:
++      gain = 0.0f;
++      break;
++    default:
++      [left setModeOff];
++      [right setModeOff];
++      return false;
++  }
++  // A malformed side must release its old effect without suppressing the other side.
++  const bool leftOK = ChiakiMFISetTrigger(left, data + 21, gain);
++  const bool rightOK = ChiakiMFISetTrigger(right, data + 10, gain);
++  return leftOK && rightOK;
++}
++#endif
+diff --git a/lib/patches/README.md b/lib/patches/README.md
+index 011a598f0bf95dc77dd7a171b614bac1645f40a5..d711050c0a40b5620a98d359a85aad497fceb077 100644
+--- a/lib/patches/README.md
++++ b/lib/patches/README.md
+@@ -16,6 +16,14 @@ Chiaki's PS5 session negotiation enables DualSense when an extended-feedback pre
+ 
+ Controls configuration remains payload version 1. These are additive optional fields: nativeHapticsEnabled, hapticStrength and adaptiveTriggersEnabled. Legacy documents decode them as false, 0.7 and false without rewriting saved mappings. Numeric validation still runs before persistence and stream activation.
+ 
++## iPadOS GameController adaptive triggers
++
++The MFi backend applies Chiaki's 47-byte trigger report to the `GCDualSenseGamepad` attached to the SDL joystick that received the command. It reads the right effect at offset 10 and the left at offset 21. Feedback (0x21) and vibration (0x26) use Apple's ten-position APIs. The zone mask enables a position and its packed three-bit value selects strength 1–8. Vibration frequency maps from the report's byte to Apple's normalized 0–1 scale. The two endpoints of mode 0x25 select the start and end of the resistance/release region. Off (0x05 or 0x00) releases a side. An unknown effect clears its side and returns an error. GameController has a normalized strength control, so Chiaki uses its software intensity levels for strong, medium and weak. See [DualSense effect encoding](https://gist.github.com/Nielk1/6d54cc2c00d2201ccb8c2720ad7538db/f73a299fdc52f43be84d39e62734192ad82bb393) and [Apple's adaptive trigger API](https://developer.apple.com/documentation/gamecontroller/gcdualsenseadaptivetrigger).
++
++Legacy byte modes 0x01 (continuous resistance), 0x02 (resistance with a release point) and 0x06 (vibration) use the corresponding GameController shapes with normalized travel and force. These are approximations of the original motor settings. The frequency byte is at offset 1 for 0x06 and offset 9 for 0x26. The protocol factory expresses it in hertz and its Apple adapter converts Apple's normalized frequency with `round(frequency * 255)`. Chiaki reverses that conversion. Physical vibration frequency on a paired controller has not been measured. A linear resistance ramp can be encoded as ten strengths in 0x21 and is preserved zone by zone. Composite bow, galloping and machine effects (0x22, 0x23, 0x27) have additional release or timing behavior that the Apple API cannot reproduce. Unverified limited and calibration modes also fall back to off. [Trigger factory and Apple adapter](https://gist.github.com/Nielk1/6d54cc2c00d2201ccb8c2720ad7538db/f73a299fdc52f43be84d39e62734192ad82bb393) · [Apple vibration parameter contract](https://developer.apple.com/documentation/gamecontroller/gcdualsenseadaptivetrigger/setmodevibration(amplitudes:frequency:)).
++
++The MFi driver reads each trigger's reported mode and status on input updates and publishes the existing packed trigger-state property. The native `chiaki-dualsense-test` includes a captured Remote Play feedback packet and checks the requested GameController methods, positions, strengths, frequency, return-to-off and status translation using recording endpoints.
++
+ ## Verification boundary
+ 
+ Native tests cover PCM signs and gain, packet offsets, trigger ordering, unsupported-device rejection, fragmented input, bounded overflow, expiry, cancellation and intensity routing. Swift tests cover preference decoding and round trips. Building and static analysis validate integration with the pinned SDL driver. Queue acceptance is not a HID-write acknowledgement, and neither proves actuator response. SDL's inherited worker does not return individual HID-write results to the app. Probe measurements on one Bluetooth DualSense with the controller resting and macOS outside Game Mode showed that the link carried about one 78-byte output report per 15 ms input interval, so this format reaches about 0.69 of real time there. With Chiaki-ng full screen in Game Mode the interval drops to 7.5 ms and the same reports reach about 1.36 times real time; on that link the user judged the feel close to the wired route. Simultaneous effects and physical latency remain unverified; the GUI labels native output experimental.
+diff --git a/lib/patches/sdl3-mfi-dualsense-input.patch b/lib/patches/sdl3-mfi-dualsense-input.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..8edf7017106c19c56a4ccb76d687488a8fa9e187
+--- /dev/null
++++ b/lib/patches/sdl3-mfi-dualsense-input.patch
+@@ -0,0 +1,119 @@
++--- a/src/joystick/apple/SDL_mfijoystick.m
+++++ b/src/joystick/apple/SDL_mfijoystick.m
++@@ -292,6 +292,19 @@
++         }
++     }
++     return false;
+++}
+++
+++static GCDualSenseGamepad *IOS_DualSenseInput(GCController *controller)
+++{
+++    if (@available(macOS 11.3, iOS 14.5, tvOS 14.5, *)) {
+++        if ([controller.physicalInputProfile isKindOfClass:GCDualSenseGamepad.class]) {
+++            return (GCDualSenseGamepad *)controller.physicalInputProfile;
+++        }
+++        if ([controller.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) {
+++            return (GCDualSenseGamepad *)controller.extendedGamepad;
+++        }
+++    }
+++    return nil;
++ }
++ 
++ static bool IOS_AddMFIJoystickDevice(SDL_JoystickDeviceItem *device, GCController *controller)
++@@ -404,7 +417,7 @@
++     }
++ 
++     if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
++-        if (controller.physicalInputProfile.buttons[GCInputDualShockTouchpadButton] != nil) {
+++        if (IOS_DualSenseInput(controller) || controller.physicalInputProfile.buttons[GCInputDualShockTouchpadButton] != nil) {
++             device->has_dualshock_touchpad = TRUE;
++         }
++         if (controller.physicalInputProfile.buttons[GCInputXboxPaddleOne] != nil) {
++@@ -947,7 +960,9 @@
++             if (motion && motion.hasRotationRate) {
++                 SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_GYRO, 0.0f);
++             }
++-            if (motion && motion.hasGravityAndUserAcceleration) {
+++            // DualSense exposes total acceleration even if gravity and user
+++            // acceleration are not available as separate measurements.
+++            if (motion && (device->is_ps5 || motion.hasGravityAndUserAcceleration)) {
++                 SDL_PrivateJoystickAddSensor(joystick, SDL_SENSOR_ACCEL, 0.0f);
++             }
++         }
++@@ -1175,20 +1190,29 @@
++ 
++         if (@available(macOS 11.0, iOS 14.0, tvOS 14.0, *)) {
++             if (device->has_dualshock_touchpad) {
++-                GCControllerDirectionPad *dpad;
++-
++-                dpad = controller.physicalInputProfile.dpads[GCInputDualShockTouchpadOne];
++-                if (dpad.xAxis.value != 0.f || dpad.yAxis.value != 0.f) {
++-                    SDL_SendJoystickTouchpad(timestamp, joystick, 0, 0, true, (1.0f + dpad.xAxis.value) * 0.5f, 1.0f - (1.0f + dpad.yAxis.value) * 0.5f, 1.0f);
++-                } else {
++-                    SDL_SendJoystickTouchpad(timestamp, joystick, 0, 0, false, 0.0f, 0.0f, 1.0f);
++-                }
++-
++-                dpad = controller.physicalInputProfile.dpads[GCInputDualShockTouchpadTwo];
++-                if (dpad.xAxis.value != 0.f || dpad.yAxis.value != 0.f) {
++-                    SDL_SendJoystickTouchpad(timestamp, joystick, 0, 1, true, (1.0f + dpad.xAxis.value) * 0.5f, 1.0f - (1.0f + dpad.yAxis.value) * 0.5f, 1.0f);
++-                } else {
++-                    SDL_SendJoystickTouchpad(timestamp, joystick, 0, 1, false, 0.0f, 0.0f, 1.0f);
+++                GCDualSenseGamepad *dualSense = IOS_DualSenseInput(controller);
+++                for (int finger = 0; finger < 2; ++finger) {
+++                    GCControllerDirectionPad *dpad;
+++                    if (dualSense) {
+++                        dpad = finger == 0 ? dualSense.touchpadPrimary : dualSense.touchpadSecondary;
+++                    } else {
+++                        dpad = controller.physicalInputProfile.dpads[finger == 0 ? GCInputDualShockTouchpadOne : GCInputDualShockTouchpadTwo];
+++                    }
+++                    const float x = dpad.xAxis.value;
+++                    const float y = dpad.yAxis.value;
+++                    bool down = x != 0.0f || y != 0.0f;
+++                    // Bare dpad profiles only supply position. A touch collection
+++                    // can distinguish a finger at the centre from a lifted finger.
+++                    GCControllerElement *collection = dpad.collection;
+++                    if ([collection isKindOfClass:GCControllerTouchpad.class]) {
+++                        GCControllerTouchpad *touchpad = (GCControllerTouchpad *)collection;
+++                        if (touchpad.touchSurface == dpad) {
+++                            down = touchpad.touchState != GCTouchStateUp;
+++                        }
+++                    }
+++                    SDL_SendJoystickTouchpad(timestamp, joystick, 0, finger, down,
+++                                             down ? (1.0f + x) * 0.5f : 0.0f,
+++                                             down ? (1.0f - y) * 0.5f : 0.0f, down ? 1.0f : 0.0f);
++                 }
++             }
++         }
++@@ -1205,7 +1229,7 @@
++                     data[2] = -rate.y;
++                     SDL_SendJoystickSensor(timestamp, joystick, SDL_SENSOR_GYRO, timestamp, data, 3);
++                 }
++-                if (motion.hasGravityAndUserAcceleration) {
+++                if (device->is_ps5 || motion.hasGravityAndUserAcceleration) {
++                     GCAcceleration accel = motion.acceleration;
++                     data[0] = -accel.x * SDL_STANDARD_GRAVITY;
++                     data[1] = -accel.y * SDL_STANDARD_GRAVITY;
++@@ -1668,11 +1692,21 @@
++             ++axis;
++         }
++ 
+++        GCDualSenseGamepad *dualSense = IOS_DualSenseInput(device->controller);
++         int button = 0;
++         for (id key in device->buttons) {
++             SDL_InputMapping *mapping = NULL;
++-
++-            if ([(NSString *)key isEqualToString:GCInputButtonA]) {
+++            GCControllerButtonInput *input = dualSense ? device->controller.physicalInputProfile.buttons[key] : nil;
+++
+++            if (input && input == dualSense.touchpadButton) {
+++                mapping = &out->touchpad;
+++            } else if (input && input == dualSense.buttonHome) {
+++                mapping = &out->guide;
+++            } else if (input && input == dualSense.buttonMenu) {
+++                mapping = &out->start;
+++            } else if (input && input == dualSense.buttonOptions) {
+++                mapping = &out->back;
+++            } else if ([(NSString *)key isEqualToString:GCInputButtonA]) {
++                 if (device->is_siri_remote > 1) {
++                     // GCInputButtonA is triggered for any D-Pad press, ignore it in favor of "Button Center"
++                 } else if (device->has_nintendo_buttons) {
+diff --git a/lib/patches/sdl3-mfi-dualsense-triggers.patch b/lib/patches/sdl3-mfi-dualsense-triggers.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..a385ebe907822b6cb62f0f5e05474d980827bb25
+--- /dev/null
++++ b/lib/patches/sdl3-mfi-dualsense-triggers.patch
+@@ -0,0 +1,173 @@
++diff --git a/src/joystick/apple/SDL_mfijoystick.m b/src/joystick/apple/SDL_mfijoystick.m
++index 36e18f0..347420d 100644
++--- a/src/joystick/apple/SDL_mfijoystick.m
+++++ b/src/joystick/apple/SDL_mfijoystick.m
++@@ -63,6 +63,28 @@ @interface GCController (SDL)
++ 
++ #import <CoreHaptics/CoreHaptics.h>
++ 
+++#ifdef SDL_PLATFORM_IOS
+++#include "ChiakiMFITriggers.h"
+++
+++// The input and output paths must agree on the typed profile of this GCController.
+++static GCDualSenseGamepad *IOS_DualSenseInput(GCController *controller);
+++
+++static void SDLCALL ChiakiMFIReleaseController(void *unused, void *value)
+++{
+++    CFRelease(value);
+++}
+++
+++static void ChiakiMFIReleaseEffects(SDL_JoystickDeviceItem *device)
+++{
+++    if (device->chiaki_trigger_effects) {
+++        GCDualSenseGamepad *pad = IOS_DualSenseInput(device->controller);
+++        [pad.leftTrigger setModeOff];
+++        [pad.rightTrigger setModeOff];
+++        device->chiaki_trigger_effects = false;
+++    }
+++}
+++#endif
+++
++ #endif // SDL_JOYSTICK_MFI
++ 
++ static SDL_JoystickDeviceItem *deviceList = NULL;
++@@ -102,6 +124,11 @@ static bool IsControllerPS4(GCController *controller)
++ }
++ static bool IsControllerPS5(GCController *controller)
++ {
+++#ifdef SDL_PLATFORM_IOS
+++    if (IOS_DualSenseInput(controller)) {
+++        return true;
+++    }
+++#endif
++     if (@available(macOS 10.15, iOS 13.0, tvOS 13.0, *)) {
++         if ([controller.productCategory isEqualToString:@"DualSense"]) {
++             return true;
++@@ -721,6 +748,13 @@ static void IOS_AddJoystickDevice(GCController *controller)
++     }
++ 
++     if (device->joystick) {
+++#if defined(SDL_PLATFORM_IOS) && defined(SDL_JOYSTICK_MFI)
+++        ChiakiMFIReleaseEffects(device);
+++        SDL_PropertiesID props = SDL_GetJoystickProperties(device->joystick);
+++        SDL_ClearProperty(props, "SDL.joystick.chiaki.trigger_state");
+++        SDL_ClearProperty(props, "chiaki.mfi.adaptiveTriggers");
+++        SDL_ClearProperty(props, "chiaki.mfi.controller");
+++#endif
++         device->joystick->hwdata = NULL;
++     }
++ 
++@@ -932,6 +966,16 @@ static bool IOS_JoystickOpen(SDL_Joystick *joystick, int device_index)
++ 
++     @autoreleasepool {
++ #ifdef SDL_JOYSTICK_MFI
+++#ifdef SDL_PLATFORM_IOS
+++        if (device->controller) {
+++            SDL_PropertiesID props = SDL_GetJoystickProperties(joystick);
+++            SDL_SetPointerPropertyWithCleanup(props, "chiaki.mfi.controller",
+++                                              (__bridge_retained void *)device->controller,
+++                                              ChiakiMFIReleaseController, NULL);
+++            GCDualSenseGamepad *pad = IOS_DualSenseInput(device->controller);
+++            SDL_SetBooleanProperty(props, "chiaki.mfi.adaptiveTriggers", pad.leftTrigger && pad.rightTrigger);
+++        }
+++#endif
++         if (device->pause_button_index >= 0) {
++             GCController *controller = device->controller;
++             controller.controllerPausedHandler = ^(GCController *c) {
++@@ -1281,8 +1325,8 @@ - (bool)setIntensity:(float)intensity
++             }
++ 
++             if (intensity == 0.0f) {
++-                if (self.player && self.active) {
++-                    [self.player stopAtTime:0 error:&error];
+++                if (self.player && self.active && ![self.player stopAtTime:0 error:&error]) {
+++                    return SDL_SetError("Couldn't stop haptic player: %s", error.localizedDescription.UTF8String ?: "no detail");
++                 }
++                 self.active = false;
++                 return true;
++@@ -1304,13 +1348,14 @@ - (bool)setIntensity:(float)intensity
++             }
++ 
++             param = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:intensity relativeTime:0];
++-            [self.player sendParameters:[NSArray arrayWithObject:param] atTime:0 error:&error];
++-            if (error != nil) {
++-                return SDL_SetError("Couldn't update haptic player: %s", [error.localizedDescription UTF8String]);
+++            if (![self.player sendParameters:[NSArray arrayWithObject:param] atTime:0 error:&error]) {
+++                return SDL_SetError("Couldn't update haptic player: %s", error.localizedDescription.UTF8String ?: "no detail");
++             }
++ 
++             if (!self.active) {
++-                [self.player startAtTime:0 error:&error];
+++                if (![self.player startAtTime:0 error:&error]) {
+++                    return SDL_SetError("Couldn't start haptic player: %s", error.localizedDescription.UTF8String ?: "no detail");
+++                }
++                 self.active = true;
++             }
++         }
++@@ -1516,6 +1561,22 @@ static bool IOS_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, U
++ 
++ static bool IOS_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size)
++ {
+++#if defined(SDL_PLATFORM_IOS) && defined(SDL_JOYSTICK_MFI)
+++    @autoreleasepool {
+++        SDL_JoystickDeviceItem *device = joystick->hwdata;
+++        if (device && device->is_ps5 && SDL_GetJoystickVendor(joystick) == USB_VENDOR_SONY &&
+++            ChiakiMFIIsTriggerReport(data, size)) {
+++            GCDualSenseGamepad *pad = IOS_DualSenseInput(device->controller);
+++            if (pad.leftTrigger && pad.rightTrigger) {
+++                device->chiaki_trigger_effects = true;
+++                if (ChiakiMFIApplyTriggerReport(data, size, pad.leftTrigger, pad.rightTrigger)) {
+++                    return true;
+++                }
+++                return SDL_SetError("Unsupported DualSense adaptive trigger effect");
+++            }
+++        }
+++    }
+++#endif
++     return SDL_Unsupported();
++ }
++ 
++@@ -1550,6 +1611,19 @@ static void IOS_JoystickUpdate(SDL_Joystick *joystick)
++     }
++ 
++     if (device->controller) {
+++#if defined(SDL_PLATFORM_IOS) && defined(SDL_JOYSTICK_MFI)
+++        @autoreleasepool {
+++            GCDualSenseGamepad *pad = IOS_DualSenseInput(device->controller);
+++            if (pad.leftTrigger && pad.rightTrigger) {
+++                SDL_PropertiesID props = SDL_GetJoystickProperties(joystick);
+++                Sint64 state = 0x10000 | ChiakiMFITriggerState(pad.leftTrigger) |
+++                               ((Sint64)ChiakiMFITriggerState(pad.rightTrigger) << 8);
+++                if (state != SDL_GetNumberProperty(props, "SDL.joystick.chiaki.trigger_state", 0)) {
+++                    SDL_SetNumberProperty(props, "SDL.joystick.chiaki.trigger_state", state);
+++                }
+++            }
+++        }
+++#endif
++         IOS_MFIJoystickUpdate(joystick);
++     }
++ }
++@@ -1562,6 +1636,9 @@ static void IOS_JoystickClose(SDL_Joystick *joystick)
++         return;
++     }
++ 
+++#if defined(SDL_PLATFORM_IOS) && defined(SDL_JOYSTICK_MFI)
+++    ChiakiMFIReleaseEffects(device);
+++#endif
++     device->joystick = NULL;
++ 
++ #ifdef SDL_JOYSTICK_MFI
++diff --git a/src/joystick/apple/SDL_mfijoystick_c.h b/src/joystick/apple/SDL_mfijoystick_c.h
++index 6e275c0..5a883ac 100644
++--- a/src/joystick/apple/SDL_mfijoystick_c.h
+++++ b/src/joystick/apple/SDL_mfijoystick_c.h
++@@ -49,6 +49,9 @@ typedef struct joystick_hwdata
++     bool is_xbox;
++     bool is_ps4;
++     bool is_ps5;
+++#ifdef SDL_PLATFORM_IOS
+++    bool chiaki_trigger_effects;
+++#endif
++     bool is_switch_pro;
++     bool is_switch_joycon_pair;
++     bool is_switch_joyconL;
